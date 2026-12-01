@@ -58,10 +58,13 @@ func (f *FS) Filewrite(r *sftp.Request) (io.WriterAt, error) {
 // handles write packets on a pool of workers, so pipelined writes from one
 // client can reach WriteAt a few chunks out of order. The writer holds such
 // chunks until the gap before them is filled. A chunk further ahead than the
-// window, or more held data than the cap, aborts the upload.
+// window, or more held data than the cap, aborts the upload. OpenSSH sftp
+// keeps 64 writes of 32 KiB in flight, and on a fast link the workers can
+// deliver nearly all of them before the first, so the chunk cap sits above
+// that and the 4 MiB byte cap is the real bound on held memory.
 const (
 	maxReorderBytes  = 4 << 20 // furthest a chunk may start beyond the next expected offset, and the cap on held bytes
-	maxReorderChunks = 16      // most chunks held at once
+	maxReorderChunks = 128     // most chunks held at once
 	baseWindow       = 8       // chunks gathered before the start offset of a resume is fixed
 )
 

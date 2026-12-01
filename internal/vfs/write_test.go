@@ -412,6 +412,32 @@ func TestReorderedChunksAreStreamedInOrder(t *testing.T) {
 	}
 }
 
+// OpenSSH keeps 64 writes in flight; a worker pool can deliver all of them
+// before the first one. The writer must hold them, not abort.
+func TestFullOpenSSHWindowOutOfOrderIsStreamed(t *testing.T) {
+	fx := newFixture(t, nil, Options{}, testServers)
+	w, err := fx.fs.Filewrite(openReq("/survival/window.bin", fxfWrite|fxfCreat))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	const chunk, chunks = 32 << 10, 64
+	data := pattern(chunks * chunk)
+	order := make([]int, 0, chunks)
+	for i := 1; i < chunks; i++ {
+		order = append(order, i)
+	}
+	order = append(order, 0)
+	for _, i := range order {
+		if n, err := w.WriteAt(data[i*chunk:(i+1)*chunk], int64(i*chunk)); err != nil || n != chunk {
+			t.Fatalf("WriteAt chunk %d = %d, %v", i, n, err)
+		}
+	}
+	closeOrFail(t, w)
+	if got, _ := fx.api.fileData(testNS, "survival", "/window.bin"); !bytes.Equal(got, data) {
+		t.Fatalf("upload differs: got %d bytes, want %d", len(got), len(data))
+	}
+}
+
 func TestChunkGapAtCloseAbortsWithoutCommit(t *testing.T) {
 	fx := newFixture(t, nil, Options{}, testServers)
 	w, err := fx.fs.Filewrite(openReq("/survival/gap.bin", fxfWrite|fxfCreat))

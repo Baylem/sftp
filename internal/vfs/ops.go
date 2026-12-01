@@ -75,18 +75,27 @@ func (f *FS) PosixRename(r *sftp.Request) error {
 	return f.rename(r.Context(), r.Filepath, r.Target, true)
 }
 
+// SSH_FILEXFER_ATTR_* bits of a Setstat request's attribute flags.
+const (
+	attrFlagSize   = 0x00000001
+	attrFlagUIDGID = 0x00000002
+)
+
 // setstat accepts mode and time changes as no-ops, after checking the path
 // exists. Owner changes are refused, and so is truncation through attributes.
+//
+// The attribute flags come from r.Flags: for Setstat (and Fsetstat) pkg/sftp
+// stores the packet's attribute flags there. r.AttrFlags() reads a private
+// copy that only the library's own packet decoding fills since v1.13.13.
 func (f *FS) setstat(ctx context.Context, r *sftp.Request) error {
 	loc, err := f.resolve(ctx, r.Filepath)
 	if err != nil {
 		return err
 	}
-	flags := r.AttrFlags()
-	if flags.UidGid {
+	if r.Flags&attrFlagUIDGID != 0 {
 		return sftp.ErrSSHFxPermissionDenied
 	}
-	if flags.Size {
+	if r.Flags&attrFlagSize != 0 {
 		return sftp.ErrSSHFxOpUnsupported
 	}
 	if loc.virtual() {
