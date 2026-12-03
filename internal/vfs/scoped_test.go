@@ -24,11 +24,11 @@ func TestPinnedTargetAndTreeFileHandles(t *testing.T) {
 				}
 				if r.URL.Query().Get("expectedUID") != "old" {
 					t.Error("missing immutable UID")
-					http.Error(w, "uid", 403)
+					http.Error(w, "uid", http.StatusForbidden)
 					return
 				}
 				if stale.Load() {
-					http.Error(w, "denied", 403)
+					http.Error(w, "denied", http.StatusForbidden)
 					return
 				}
 				switch r.URL.Path {
@@ -39,12 +39,12 @@ func TestPinnedTargetAndTreeFileHandles(t *testing.T) {
 					case "mkdir":
 						http.NotFound(w, r)
 					default:
-						http.Error(w, "stat denied", 403)
+						http.Error(w, "stat denied", http.StatusForbidden)
 					}
 				case "/servers/one/files/download":
 					_, _ = io.WriteString(w, "contents")
 				case "/servers/one/files/mkdir":
-					w.WriteHeader(204)
+					w.WriteHeader(http.StatusNoContent)
 				default:
 					t.Errorf("unexpected %s", r.URL)
 				}
