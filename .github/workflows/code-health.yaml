@@ -1,0 +1,24 @@
+# Code health: the shared GameplanePanel check, pinned by SHA. Duplicated code
+# in production code fails the job; files over the size limit are only listed
+# in one PR comment, updated on every push. Limits and details:
+# https://github.com/GameplanePanel/Gameplane/blob/master/.github/workflows/code-health.yaml
+name: code health
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: code-health-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  code-health:
+    permissions:
+      contents: read
+      pull-requests: write # the sticky PR comment
+    uses: GameplanePanel/Gameplane/.github/workflows/code-health.yaml@078cfc8ff5ac21389152394a7d9a7dc18023679d # master
