@@ -21,7 +21,7 @@ concurrency:
 
 jobs:
   ci:
-    uses: GameplanePanel/Gameplane/.github/workflows/go-component.yaml@772d7bd92f6f713749b4bfa0cf79c8e072d10613 # TEMP: Gameplane ci/e2e-on-component-prs
+    uses: GameplanePanel/Gameplane/.github/workflows/go-component.yaml@a34d557fca867328146a9bfe62699e1165d9eb46 # TEMP: Gameplane ci/e2e-on-component-prs
     with:
       gameplane-ref: ci/e2e-on-component-prs # TEMP: drop once the Gameplane PR merges
       # This repo is the sftp/ submodule in Gameplane; the Dockerfile copies sftp/...
