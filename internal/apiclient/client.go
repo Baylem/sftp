@@ -492,6 +492,14 @@ func (f *Files) Stat(ctx context.Context, path string) (Entry, error) {
 	return f.Probe(ctx, path, "")
 }
 
+// CheckListedStat asks the API to authorize a stat of an entry already
+// returned by List. A supporting API skips the agent and returns 204.
+// Earlier APIs perform the full stat, which also checks permission.
+func (f *Files) CheckListedStat(ctx context.Context, path string) error {
+	q := f.query(url.Values{"path": {path}, "listed": {"1"}})
+	return f.c.exec(ctx, "stat", http.MethodGet, f.endpoint("stat"), f.token, q, nil)
+}
+
 // Probe asks for only the type and size needed by a file operation. An older
 // API has no inventory UID and still uses its original stat contract.
 func (f *Files) Probe(ctx context.Context, path, intent string) (Entry, error) {

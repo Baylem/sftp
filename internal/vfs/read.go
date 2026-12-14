@@ -45,7 +45,6 @@ func (f *FS) Fileread(r *sftp.Request) (io.ReaderAt, error) {
 		size:    e.Size,
 		release: release,
 		pinned:  loc.uid != "",
-		checked: time.Now(),
 	}, nil
 }
 
@@ -54,7 +53,6 @@ func (f *FS) Fileread(r *sftp.Request) (io.ReaderAt, error) {
 // a Range request. The file is never buffered whole.
 type readerAt struct {
 	pinned  bool
-	checked time.Time
 	ctx     context.Context
 	fs      *FS
 	files   *apiclient.Files
@@ -63,6 +61,8 @@ type readerAt struct {
 	release func()
 
 	mu        sync.Mutex // guards the fields below and serialises reads
+	checked   time.Time  // most recent read request, for idle detection
+	verified  time.Time  // start of the most recent authorized download or probe
 	cur       io.ReadCloser
 	pos       int64 // offset the next byte of cur comes from
 	closed    bool
@@ -78,6 +78,12 @@ type readerAt struct {
 const (
 	maxSkipBytes = 2 << 20 // largest forward gap bridged on the open stream
 	maxHeldBytes = 4 << 20 // cap on skipped bytes kept
+
+	// The API revalidates active downloads every five seconds. Use the
+	// same absolute limit for bytes buffered here or by the HTTP client,
+	// and check sooner when a client resumes after an idle period.
+	readRecheckInterval = 5 * time.Second
+	readIdleInterval    = time.Second
 )
 
 // heldRange is a run of file bytes read past and kept for a later ReadAt.
@@ -100,16 +106,10 @@ func (r *readerAt) ReadAt(p []byte, off int64) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	// Buffers can survive a slow client's idle period. Check the UID and
-	// current read/download/transport grants before serving those bytes.
-	if r.pinned && time.Since(r.checked) >= time.Second {
-		if _, err := r.files.Probe(r.ctx, r.path, "read"); err != nil {
-			r.dropCur()
-			r.held = nil
-			r.heldBytes = 0
-			return 0, r.fs.fail("read", err)
+	if r.pinned {
+		if err := r.checkRead(off); err != nil {
+			return 0, err
 		}
-		r.checked = time.Now()
 	}
 	if r.takeHeld(p, off) {
 		return len(p), nil
@@ -151,6 +151,28 @@ func (r *readerAt) ReadAt(p []byte, off int64) (int, error) {
 		retried = true
 	}
 	return n, nil
+}
+
+func (r *readerAt) checkRead(off int64) error {
+	now := time.Now()
+	idle := now.Sub(r.checked) >= readIdleInterval
+	r.checked = now
+	// A fresh Range request authorizes itself. Only recheck separately
+	// when this read can use held data or the existing HTTP body.
+	if r.heldBytes == 0 && (r.cur == nil || off < r.pos || off-r.pos > maxSkipBytes) {
+		return nil
+	}
+	if !idle && now.Sub(r.verified) < readRecheckInterval {
+		return nil
+	}
+	if _, err := r.files.Probe(r.ctx, r.path, "read"); err != nil {
+		r.dropCur()
+		r.held = nil
+		r.heldBytes = 0
+		return r.fs.fail("read", err)
+	}
+	r.verified = now
+	return nil
 }
 
 // skipTo reads the open stream forward to pos and keeps the bytes it passes.
@@ -207,6 +229,7 @@ func (r *readerAt) takeHeld(p []byte, off int64) bool {
 // file, not an error.
 func (r *readerAt) open(pos int64) error {
 	r.dropCur()
+	started := time.Now()
 	body, err := r.files.Download(r.ctx, r.path, pos)
 	if err != nil {
 		if errors.Is(err, apiclient.ErrBadOffset) {
@@ -216,6 +239,7 @@ func (r *readerAt) open(pos int64) error {
 	}
 	r.cur = body
 	r.pos = pos
+	r.verified = started
 	return nil
 }
 

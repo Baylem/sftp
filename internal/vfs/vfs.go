@@ -351,6 +351,11 @@ func (f *FS) statLocation(ctx context.Context, loc location) (fileInfo, error) {
 		return f.virtualInfo(loc.server), nil
 	default:
 		if info, ok := f.cachedInfo(loc, statCacheTTL); ok {
+			if loc.uid != "" {
+				if err := f.filesFor(loc).CheckListedStat(ctx, loc.rest); err != nil {
+					return fileInfo{}, f.fail("stat", err)
+				}
+			}
 			return info, nil
 		}
 		e, err := f.filesFor(loc).Stat(ctx, loc.rest)
