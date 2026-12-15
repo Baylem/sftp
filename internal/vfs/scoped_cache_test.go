@@ -2,6 +2,8 @@ package vfs
 
 import (
 	"errors"
+	"io"
+	"math"
 	"testing"
 	"time"
 
@@ -93,10 +95,21 @@ func TestPinnedReadRechecksAfterIdleAndDuringContinuousReads(t *testing.T) {
 	read(1, 1)
 	read(4, 1) // Hold bytes 2 and 3.
 	reader.checked = time.Now().Add(-2 * time.Second)
+	if n, err := reader.ReadAt(make([]byte, 1), math.MaxInt64); n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("offset past EOF: %d %v", n, err)
+	}
+	read(0, 1) // A backward seek outside the held range needs only the new download.
+	if got := fx.api.snapshot().downloads; got != 2 {
+		t.Fatalf("backward seek opened %d downloads", got)
+	}
+	reader.checked = time.Now().Add(-2 * time.Second)
 	read(2, 2)
 	reader.verified = time.Now().Add(-6 * time.Second)
 	reader.checked = time.Now()
 	read(3, 3)
 	reader.verified = time.Now().Add(-6 * time.Second)
 	read(0, 3) // A new download verifies the backward seek itself.
+	if got := fx.api.snapshot().downloads; got != 3 {
+		t.Fatalf("held reads and a backward seek opened %d downloads", got)
+	}
 }

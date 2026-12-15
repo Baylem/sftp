@@ -22,8 +22,9 @@ const (
 
 // cachedStat is a listing entry and when it was listed.
 type cachedStat struct {
-	info fileInfo
-	at   time.Time
+	info   fileInfo
+	at     time.Time
+	pinned bool
 }
 
 // cacheKey names a path inside a server for the stat cache.
@@ -31,12 +32,28 @@ func cacheKey(loc location, p string) string {
 	return loc.namespace + "/" + loc.server + "\x00" + loc.uid + "\x00" + p
 }
 
-// rememberListing caches metadata only. Stat still checks the current
-// path and UID with the API before returning any pinned entry.
-func (f *FS) rememberListing(loc location, infos []fileInfo) {
-	now := time.Now()
+// A LIST may race a local write or delete. Mark its start so that a late
+// response cannot put invalidated entries back or extend their lifetime.
+type listingStart struct {
+	at       time.Time
+	revision uint64
+}
+
+func (f *FS) startListing() listingStart {
 	f.statMu.Lock()
 	defer f.statMu.Unlock()
+	return listingStart{at: time.Now(), revision: f.statRevision}
+}
+
+// rememberListing caches metadata only. Stat still checks the current
+// path and UID with the API before returning any pinned entry.
+func (f *FS) rememberListing(loc location, infos []fileInfo, start listingStart) {
+	f.statMu.Lock()
+	defer f.statMu.Unlock()
+	if f.statRevision != start.revision {
+		return
+	}
+	now := time.Now()
 	// A new listing replaces the folder's earlier entries, so a file that has
 	// gone since is no longer answered from the cache, and the folder's own
 	// entries do not count twice against the cap.
@@ -45,11 +62,16 @@ func (f *FS) rememberListing(loc location, infos []fileInfo) {
 		dir += "/"
 	}
 	for k, c := range f.stats {
-		if now.Sub(c.at) >= removeCacheTTL || (strings.HasPrefix(k, dir) && !strings.Contains(k[len(dir):], "/")) {
+		lifetime := removeCacheTTL
+		if c.pinned {
+			lifetime = statCacheTTL
+		}
+		if now.Sub(c.at) >= lifetime || (strings.HasPrefix(k, dir) && !strings.Contains(k[len(dir):], "/")) {
 			delete(f.stats, k)
 		}
 	}
-	if len(f.stats)+len(infos) > statCacheMax {
+	if len(f.stats)+len(infos) > statCacheMax || now.Sub(start.at) >= removeCacheTTL ||
+		(loc.uid != "" && now.Sub(start.at) >= statCacheTTL) {
 		return
 	}
 	if f.stats == nil {
@@ -61,7 +83,7 @@ func (f *FS) rememberListing(loc location, infos []fileInfo) {
 		if loc.uid != "" && info.IsDir() && info.modTime.IsZero() {
 			continue
 		}
-		f.stats[cacheKey(loc, path.Join(loc.rest, info.name))] = cachedStat{info: info, at: now}
+		f.stats[cacheKey(loc, path.Join(loc.rest, info.name))] = cachedStat{info: info, at: start.at, pinned: loc.uid != ""}
 	}
 }
 
@@ -81,6 +103,7 @@ func (f *FS) cachedInfo(loc location, maxAge time.Duration) (fileInfo, bool) {
 func (f *FS) forgetFile(loc location) {
 	f.statMu.Lock()
 	defer f.statMu.Unlock()
+	f.statRevision++
 	delete(f.stats, cacheKey(loc, loc.rest))
 }
 
@@ -91,6 +114,7 @@ func (f *FS) forget(loc location) {
 	key := cacheKey(loc, loc.rest)
 	f.statMu.Lock()
 	defer f.statMu.Unlock()
+	f.statRevision++
 	for k := range f.stats {
 		if k == key || strings.HasPrefix(k, key+"/") {
 			delete(f.stats, k)

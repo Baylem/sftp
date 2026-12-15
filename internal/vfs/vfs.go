@@ -81,8 +81,9 @@ type FS struct {
 	loadedAt time.Time
 
 	// statMu guards stats, the entries of recent listings (statcache.go).
-	statMu sync.Mutex
-	stats  map[string]cachedStat
+	statMu       sync.Mutex
+	stats        map[string]cachedStat
+	statRevision uint64
 }
 
 // New returns the file system for session. The session token is used for
@@ -351,12 +352,16 @@ func (f *FS) statLocation(ctx context.Context, loc location) (fileInfo, error) {
 		return f.virtualInfo(loc.server), nil
 	default:
 		if info, ok := f.cachedInfo(loc, statCacheTTL); ok {
-			if loc.uid != "" {
-				if err := f.filesFor(loc).CheckListedStat(ctx, loc.rest); err != nil {
-					return fileInfo{}, f.fail("stat", err)
-				}
+			if loc.uid == "" {
+				return info, nil
 			}
-			return info, nil
+			if err := f.filesFor(loc).CheckListedStat(ctx, loc.rest); err != nil {
+				return fileInfo{}, f.fail("stat", err)
+			}
+			// A writer can finish or the entry can expire during the check.
+			if checked, current := f.cachedInfo(loc, statCacheTTL); current {
+				return checked, nil
+			}
 		}
 		e, err := f.filesFor(loc).Stat(ctx, loc.rest)
 		if err != nil {
@@ -418,6 +423,7 @@ func (f *FS) listLocation(ctx context.Context, loc location) ([]fileInfo, error)
 		}
 		return sortInfos(out), nil
 	default:
+		start := f.startListing()
 		entries, err := f.filesFor(loc).List(ctx, loc.rest)
 		if err != nil {
 			return nil, f.fail("list", err)
@@ -430,7 +436,7 @@ func (f *FS) listLocation(ctx context.Context, loc location) ([]fileInfo, error)
 			}
 			out = append(out, info)
 		}
-		f.rememberListing(loc, out)
+		f.rememberListing(loc, out, start)
 		return sortInfos(out), nil
 	}
 }

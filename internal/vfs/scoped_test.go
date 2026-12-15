@@ -91,10 +91,19 @@ func TestPinnedTargetAndTreeFileHandles(t *testing.T) {
 			if _, err = reader.ReadAt(make([]byte, 1), 1); err != nil {
 				t.Fatal(err)
 			}
+			if _, err = reader.ReadAt(make([]byte, 1), 4); err != nil {
+				t.Fatal(err)
+			}
 			stale.Store(true)
 			reader.checked = time.Now().Add(-2 * time.Second)
 			if _, err = reader.ReadAt(make([]byte, 1), 0); err == nil || errors.Is(err, io.EOF) {
 				t.Fatal("served a revoked or replaced file", err)
+			}
+			// A denied fresh range must invalidate the gap held from
+			// the earlier download even if the idle timer just reset.
+			buf := []byte{'?'}
+			if n, err := reader.ReadAt(buf, 2); n != 0 || err == nil || errors.Is(err, io.EOF) || buf[0] != '?' {
+				t.Fatalf("served buffered data after denial: %q n=%d err=%v", buf, n, err)
 			}
 		})
 	}
