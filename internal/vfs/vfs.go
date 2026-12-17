@@ -346,9 +346,10 @@ func (f *FS) statLocation(ctx context.Context, loc location) (fileInfo, error) {
 	case kindServer:
 		return f.virtualInfo(loc.server), nil
 	default:
-		if info, ok := f.cachedInfo(loc, statCacheTTL); ok {
+		if info, ok := f.serveCached(loc); ok {
 			return info, nil
 		}
+		f.servedFresh(loc)
 		e, err := f.filesFor(loc).Stat(ctx, loc.rest)
 		if err != nil {
 			return fileInfo{}, f.fail("stat", err)
