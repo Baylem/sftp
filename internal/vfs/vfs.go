@@ -23,6 +23,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/GameplanePanel/gameplane/sftp/internal/apiclient"
@@ -445,6 +446,8 @@ type fileInfo struct {
 	size    int64
 	mode    fs.FileMode
 	modTime time.Time
+	// owner holds the numeric uid and gid when the API reported them.
+	owner *syscall.Stat_t
 }
 
 // Name implements os.FileInfo.
@@ -462,8 +465,16 @@ func (i fileInfo) ModTime() time.Time { return i.modTime }
 // IsDir implements os.FileInfo.
 func (i fileInfo) IsDir() bool { return i.mode.IsDir() }
 
-// Sys implements os.FileInfo. It is nil, so pkg/sftp reports uid and gid 0.
-func (i fileInfo) Sys() any { return nil }
+// Sys implements os.FileInfo. With a known owner it is a *syscall.Stat_t
+// carrying only Uid and Gid: pkg/sftp then sends the UIDGID attribute (which
+// OpenSSH needs before chown and chgrp) and shows the ids in "ls -l".
+// Without one it is nil, and pkg/sftp sends no owner (ls shows 0 0).
+func (i fileInfo) Sys() any {
+	if i.owner == nil {
+		return nil
+	}
+	return i.owner
+}
 
 // entryInfo converts an API entry to a fileInfo.
 func entryInfo(e apiclient.Entry) fileInfo {
@@ -475,7 +486,11 @@ func entryInfo(e apiclient.Entry) fileInfo {
 	if name == "" {
 		name = path.Base(e.Path)
 	}
-	return fileInfo{name: name, size: e.Size, mode: mode, modTime: e.ModTime}
+	info := fileInfo{name: name, size: e.Size, mode: mode, modTime: e.ModTime}
+	if e.HasOwner {
+		info.owner = &syscall.Stat_t{Uid: e.UID, Gid: e.GID}
+	}
+	return info
 }
 
 // listerAt serves a slice of infos to pkg/sftp in pieces.

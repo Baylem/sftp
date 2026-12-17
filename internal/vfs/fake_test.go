@@ -55,6 +55,8 @@ type node struct {
 	dir  bool
 	data []byte
 	mod  time.Time
+	// owner, when set, is reported as uid/gid like a current agent does.
+	owner *[2]uint32
 }
 
 // stats is a copy of the fake's call counters, taken under its lock.
@@ -65,6 +67,7 @@ type stats struct {
 	ranges        []string
 	streamQueries []url.Values
 	deletes       []url.Values
+	chowns        []url.Values
 }
 
 // fakeAPI is an in-memory stand-in for the Gameplane API's SFTP file routes.
@@ -77,6 +80,7 @@ type fakeAPI struct {
 	servers    []apiclient.ServerRef
 	trees      map[string]map[string]*node
 	streamFail int // when non-zero, PUT answers this status without committing
+	chownFail  int // when non-zero, chown answers this status without changing anything
 	st         stats
 }
 
@@ -161,6 +165,7 @@ func (f *fakeAPI) snapshot() stats {
 	s.ranges = append([]string(nil), f.st.ranges...)
 	s.streamQueries = append([]url.Values(nil), f.st.streamQueries...)
 	s.deletes = append([]url.Values(nil), f.st.deletes...)
+	s.chowns = append([]url.Values(nil), f.st.chowns...)
 	return s
 }
 
@@ -189,12 +194,14 @@ func hasChildren(m map[string]*node, dir string) bool {
 
 // wireEntry is the JSON shape of the API's Entry.
 type wireEntry struct {
-	Name    string `json:"name"`
-	Path    string `json:"path"`
-	Size    int64  `json:"size"`
-	Mode    string `json:"mode"`
-	Dir     bool   `json:"dir"`
-	ModTime string `json:"modTime"`
+	Name    string  `json:"name"`
+	Path    string  `json:"path"`
+	Size    int64   `json:"size"`
+	Mode    string  `json:"mode"`
+	Dir     bool    `json:"dir"`
+	ModTime string  `json:"modTime"`
+	UID     *uint32 `json:"uid,omitempty"`
+	GID     *uint32 `json:"gid,omitempty"`
 }
 
 func toWire(p string, n *node) wireEntry {
@@ -210,7 +217,12 @@ func toWire(p string, n *node) wireEntry {
 	if mt.IsZero() {
 		mt = fixedTime
 	}
-	return wireEntry{Name: name, Path: p, Size: int64(len(n.data)), Mode: mode, Dir: n.dir, ModTime: mt.UTC().Format(time.RFC3339)}
+	e := wireEntry{Name: name, Path: p, Size: int64(len(n.data)), Mode: mode, Dir: n.dir, ModTime: mt.UTC().Format(time.RFC3339)}
+	if n.owner != nil {
+		uid, gid := n.owner[0], n.owner[1]
+		e.UID, e.GID = &uid, &gid
+	}
+	return e
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
@@ -256,7 +268,7 @@ func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	want := map[string]string{
 		"list": http.MethodGet, "stat": http.MethodGet, "download": http.MethodGet,
-		"mkdir": http.MethodPost, "rename": http.MethodPost,
+		"mkdir": http.MethodPost, "rename": http.MethodPost, "chown": http.MethodPost,
 		"delete": http.MethodDelete, "stream": http.MethodPut,
 	}[parts[3]]
 	if want == "" {
@@ -290,6 +302,8 @@ func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 		f.delete(w, m, p, q)
 	case "stream":
 		f.stream(w, r, m, p, q)
+	case "chown":
+		f.chown(w, m, p, q)
 	}
 }
 
@@ -511,4 +525,54 @@ func names(t *testing.T, l sftp.ListerAt) []string {
 		out = append(out, fi.Name())
 	}
 	return out
+}
+
+// chownAllowed are the ids the fake's agent accepts: the game's (1000) and
+// its own (65532), like an agent started with --chown-uid=1000.
+var chownAllowed = map[string]bool{"1000": true, "65532": true}
+
+// chown sets the owner of one entry. Caller holds mu.
+func (f *fakeAPI) chown(w http.ResponseWriter, m map[string]*node, p string, q url.Values) {
+	f.st.chowns = append(f.st.chowns, q)
+	if f.chownFail != 0 {
+		http.Error(w, "chown refused", f.chownFail)
+		return
+	}
+	n, ok := m[p]
+	if !ok {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	owner := [2]uint32{65532, 65532}
+	if n.owner != nil {
+		owner = *n.owner
+	}
+	for i, key := range []string{"uid", "gid"} {
+		v := q.Get(key)
+		if v == "" {
+			continue
+		}
+		if !chownAllowed[v] {
+			http.Error(w, "owner not allowed", http.StatusForbidden)
+			return
+		}
+		id, _ := strconv.ParseUint(v, 10, 32)
+		owner[i] = uint32(id)
+	}
+	n.owner = &owner
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// setOwner gives a seeded entry an owner the fake reports.
+func (f *fakeAPI) setOwner(ns, server, p string, uid, gid uint32) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.tree(ns, server)[p].owner = &[2]uint32{uid, gid}
+}
+
+// setChownFail makes every later chown answer status code.
+func (f *fakeAPI) setChownFail(code int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.chownFail = code
 }

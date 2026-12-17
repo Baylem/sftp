@@ -2,6 +2,7 @@ package vfs
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 
 	"github.com/GameplanePanel/gameplane/sftp/internal/apiclient"
@@ -82,21 +83,29 @@ const (
 )
 
 // setstat accepts mode and time changes as no-ops, after checking the path
-// exists. Owner changes are refused, and so is truncation through attributes.
+// exists. Owner changes (chown, chgrp) go to the API's chown, which allows
+// only the game's ids and the agent's own; truncation through attributes is
+// refused.
 //
 // The attribute flags come from r.Flags: for Setstat (and Fsetstat) pkg/sftp
 // stores the packet's attribute flags there. r.AttrFlags() reads a private
-// copy that only the library's own packet decoding fills since v1.13.13.
+// copy that only the library's own packet decoding fills since v1.13.13, so
+// the owner is read from r.Attrs here too.
 func (f *FS) setstat(ctx context.Context, r *sftp.Request) error {
+	if r.Flags&attrFlagSize != 0 {
+		return sftp.ErrSSHFxOpUnsupported
+	}
+	if r.Flags&attrFlagUIDGID != 0 {
+		uid, gid, ok := ownerAttrs(r.Flags, r.Attrs)
+		if !ok {
+			// No ids in the request: nothing to change, refuse it.
+			return sftp.ErrSSHFxPermissionDenied
+		}
+		return f.chown(ctx, r.Filepath, uid, gid)
+	}
 	loc, err := f.resolve(ctx, r.Filepath)
 	if err != nil {
 		return err
-	}
-	if r.Flags&attrFlagUIDGID != 0 {
-		return sftp.ErrSSHFxPermissionDenied
-	}
-	if r.Flags&attrFlagSize != 0 {
-		return sftp.ErrSSHFxOpUnsupported
 	}
 	if loc.virtual() {
 		return nil
@@ -105,6 +114,51 @@ func (f *FS) setstat(ctx context.Context, r *sftp.Request) error {
 		return f.fail("setstat", err)
 	}
 	return nil
+}
+
+// ownerAttrs reads the uid and gid of a setstat attribute blob. The blob
+// starts after the flags word: the size (8 bytes) comes first when set, then
+// uid and gid (4 bytes each).
+func ownerAttrs(flags uint32, attrs []byte) (uid, gid uint32, ok bool) {
+	off := 0
+	if flags&attrFlagSize != 0 {
+		off = 8
+	}
+	if len(attrs) < off+8 {
+		return 0, 0, false
+	}
+	return binary.BigEndian.Uint32(attrs[off:]), binary.BigEndian.Uint32(attrs[off+4:]), true
+}
+
+// chown sets the owner and/or group of one entry. OpenSSH sends both ids,
+// the unchanged one copied from its earlier stat, so only the id that differs
+// from the current owner goes to the API: "chown 1000 world" on a folder in a
+// group the agent may not set still works. Virtual folders and read-only
+// servers are refused.
+func (f *FS) chown(ctx context.Context, p string, uid, gid uint32) error {
+	loc, err := f.resolveWrite(ctx, p)
+	if err != nil {
+		return err
+	}
+	files := f.filesFor(loc)
+	e, err := files.Stat(ctx, loc.rest)
+	if err != nil {
+		return f.fail("chown stat", err)
+	}
+	newUID, newGID := int64(uid), int64(gid)
+	if e.HasOwner {
+		if e.UID == uid {
+			newUID = -1
+		}
+		if e.GID == gid {
+			newGID = -1
+		}
+		if newUID < 0 && newGID < 0 {
+			return nil
+		}
+	}
+	defer f.forget(loc)
+	return f.fail("chown", files.Chown(ctx, loc.rest, newUID, newGID))
 }
 
 // rename moves from to to inside one server. Virtual nodes and the server root

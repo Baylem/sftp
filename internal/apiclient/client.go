@@ -37,6 +37,7 @@ var (
 	ErrBadOffset    = errors.New("bad offset")
 	ErrBusy         = errors.New("busy: rate limited")
 	ErrUnavailable  = errors.New("unavailable")
+	ErrUnsupported  = errors.New("not supported")
 	ErrFailure      = errors.New("operation failed")
 )
 
@@ -371,17 +372,23 @@ type Entry struct {
 	Mode    string // os.FileMode.String() form, for example "drwxr-xr-x"
 	Dir     bool
 	ModTime time.Time // zero when the API sent an unparseable time
+	// UID and GID are the numeric owner and group. HasOwner is false when
+	// the agent is too old to report them.
+	UID, GID uint32
+	HasOwner bool
 }
 
 // UnmarshalJSON decodes an Entry and tolerates a bad modTime.
 func (e *Entry) UnmarshalJSON(b []byte) error {
 	var raw struct {
-		Name    string `json:"name"`
-		Path    string `json:"path"`
-		Size    int64  `json:"size"`
-		Mode    string `json:"mode"`
-		Dir     bool   `json:"dir"`
-		ModTime string `json:"modTime"`
+		Name    string  `json:"name"`
+		Path    string  `json:"path"`
+		Size    int64   `json:"size"`
+		Mode    string  `json:"mode"`
+		Dir     bool    `json:"dir"`
+		ModTime string  `json:"modTime"`
+		UID     *uint32 `json:"uid"`
+		GID     *uint32 `json:"gid"`
 	}
 	if err := json.Unmarshal(b, &raw); err != nil {
 		return err
@@ -391,6 +398,10 @@ func (e *Entry) UnmarshalJSON(b []byte) error {
 	e.Size = raw.Size
 	e.Mode = raw.Mode
 	e.Dir = raw.Dir
+	e.UID, e.GID, e.HasOwner = 0, 0, raw.UID != nil && raw.GID != nil
+	if e.HasOwner {
+		e.UID, e.GID = *raw.UID, *raw.GID
+	}
 	e.ModTime = time.Time{}
 	if t, err := time.Parse(time.RFC3339, raw.ModTime); err == nil {
 		e.ModTime = t
@@ -573,6 +584,21 @@ func (f *Files) Mkdir(ctx context.Context, path string) error {
 	return f.c.exec(ctx, "mkdir", http.MethodPost, f.endpoint("mkdir"), f.token, f.query(url.Values{"path": {path}}), nil)
 }
 
+// Chown changes the owner and/or group of one entry; a negative id is left
+// unchanged. The agent allows only the game's ids and its own (403, mapped to
+// ErrPermission, otherwise) and answers 501 (ErrUnsupported) where chown is
+// off.
+func (f *Files) Chown(ctx context.Context, path string, uid, gid int64) error {
+	q := url.Values{"path": {path}}
+	if uid >= 0 {
+		q.Set("uid", strconv.FormatInt(uid, 10))
+	}
+	if gid >= 0 {
+		q.Set("gid", strconv.FormatInt(gid, 10))
+	}
+	return f.c.exec(ctx, "chown", http.MethodPost, f.endpoint("chown"), f.token, f.query(q), nil)
+}
+
 // Delete removes one file or an empty directory. It never recurses.
 func (f *Files) Delete(ctx context.Context, path string) error {
 	return f.c.exec(ctx, "delete", http.MethodDelete, f.endpoint("delete"), f.token, f.query(url.Values{"path": {path}}), nil)
@@ -732,6 +758,8 @@ func statusSentinel(code int) error {
 		return ErrUnavailable
 	case http.StatusInsufficientStorage:
 		return ErrNoSpace
+	case http.StatusNotImplemented:
+		return ErrUnsupported
 	default:
 		return ErrFailure
 	}
