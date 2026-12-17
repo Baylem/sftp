@@ -155,3 +155,30 @@ func TestChownAfterFreshStatSendsID(t *testing.T) {
 		t.Fatalf("chown calls = %v, want only uid=65532", chowns)
 	}
 }
+
+// chgrp back to the listed group after another session changed it is the same
+// ambiguous request (here on the group): it fails instead of reporting success
+// without a change.
+func TestChgrpToListedGroupAfterChangeFails(t *testing.T) {
+	fx := newFixture(t, nil, Options{}, testServers)
+	fx.api.seedDir(testNS, "survival", "/world")
+	fx.api.seedFile(testNS, "survival", "/world/level.dat", []byte("x"))
+	fx.api.setOwner(testNS, "survival", "/world/level.dat", 65532, 1000)
+	if _, err := fx.fs.Filelist(opReq("List", "/survival/world")); err != nil {
+		t.Fatal(err)
+	}
+	fx.api.setOwner(testNS, "survival", "/world/level.dat", 65532, 65532)
+	l, err := fx.fs.Filelist(opReq("Stat", "/survival/world/level.dat"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st, ok := listNames(t, l)[0].Sys().(*syscall.Stat_t); !ok || st.Gid != 1000 {
+		t.Fatalf("stat not answered from the listing: %#v", listNames(t, l)[0].Sys())
+	}
+	if err := fx.fs.Filecmd(chownReq("/survival/world/level.dat", 65532, 1000)); !errors.Is(err, sftp.ErrSSHFxFailure) {
+		t.Fatalf("ambiguous chgrp err = %v, want failure", err)
+	}
+	if chowns := fx.api.snapshot().chowns; len(chowns) != 0 {
+		t.Fatalf("ambiguous chgrp sent %v", chowns)
+	}
+}
