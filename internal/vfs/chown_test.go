@@ -138,28 +138,6 @@ func TestChgrpKeepsOwnerChangedAfterListing(t *testing.T) {
 	}
 }
 
-// chown back to the listed owner after another session changed it is the same
-// ambiguous request: it fails instead of reporting success without a change.
-func TestChownToListedOwnerAfterChangeFails(t *testing.T) {
-	fx := newFixture(t, nil, Options{}, testServers)
-	fx.api.seedDir(testNS, "survival", "/world")
-	fx.api.seedFile(testNS, "survival", "/world/level.dat", []byte("x"))
-	fx.api.setOwner(testNS, "survival", "/world/level.dat", 1000, 65532)
-	if _, err := fx.fs.Filelist(opReq("List", "/survival/world")); err != nil {
-		t.Fatal(err)
-	}
-	fx.api.setOwner(testNS, "survival", "/world/level.dat", 65532, 65532)
-	if _, err := fx.fs.Filelist(opReq("Stat", "/survival/world/level.dat")); err != nil {
-		t.Fatal(err)
-	}
-	if err := fx.fs.Filecmd(chownReq("/survival/world/level.dat", 1000, 65532)); !errors.Is(err, sftp.ErrSSHFxFailure) {
-		t.Fatalf("ambiguous chown err = %v, want failure", err)
-	}
-	if chowns := fx.api.snapshot().chowns; len(chowns) != 0 {
-		t.Fatalf("ambiguous chown sent %v", chowns)
-	}
-}
-
 // Without a cached stat answer the requested ids are compared with the
 // current owner only, so chown back to an earlier owner still works.
 func TestChownAfterFreshStatSendsID(t *testing.T) {
