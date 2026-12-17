@@ -24,10 +24,12 @@ const (
 	statCacheMax = 20000
 )
 
-// cachedStat is a listing entry and when it was listed.
+// cachedStat is a listing entry and when it was listed. servedAt is when a
+// Stat or Lstat last answered with it, zero once an answer came from the API.
 type cachedStat struct {
-	info fileInfo
-	at   time.Time
+	info     fileInfo
+	at       time.Time
+	servedAt time.Time
 }
 
 // cacheKey names a path inside a server for the stat cache.
@@ -73,6 +75,47 @@ func (f *FS) cachedInfo(loc location, maxAge time.Duration) (fileInfo, bool) {
 		return fileInfo{}, false
 	}
 	return c.info, true
+}
+
+// serveCached is cachedInfo for a Stat or Lstat answer: it notes that the
+// client was told this entry, for servedOwner.
+func (f *FS) serveCached(loc location) (fileInfo, bool) {
+	key := cacheKey(loc, loc.rest)
+	f.statMu.Lock()
+	defer f.statMu.Unlock()
+	c, ok := f.stats[key]
+	if !ok || time.Since(c.at) >= statCacheTTL {
+		return fileInfo{}, false
+	}
+	c.servedAt = time.Now()
+	f.stats[key] = c
+	return c.info, true
+}
+
+// servedFresh notes that the last Stat or Lstat answer for loc came from the
+// API, so servedOwner no longer reports the listed owner.
+func (f *FS) servedFresh(loc location) {
+	key := cacheKey(loc, loc.rest)
+	f.statMu.Lock()
+	defer f.statMu.Unlock()
+	if c, ok := f.stats[key]; ok && !c.servedAt.IsZero() {
+		c.servedAt = time.Time{}
+		f.stats[key] = c
+	}
+}
+
+// servedOwner returns the owner the last Stat or Lstat answer for loc gave the
+// client, when that answer came from the cache within statCacheTTL. OpenSSH
+// chown and chgrp send back the id they do not change as that answer gave it,
+// so an id equal to it means "unchanged" even when the owner has changed since.
+func (f *FS) servedOwner(loc location) (uid, gid uint32, ok bool) {
+	f.statMu.Lock()
+	defer f.statMu.Unlock()
+	c, found := f.stats[cacheKey(loc, loc.rest)]
+	if !found || c.servedAt.IsZero() || time.Since(c.servedAt) >= statCacheTTL || c.info.owner == nil {
+		return 0, 0, false
+	}
+	return c.info.owner.Uid, c.info.owner.Gid, true
 }
 
 // forget drops loc and everything below it from the cache. Every change made

@@ -146,6 +146,16 @@ func (f *FS) chown(ctx context.Context, p string, uid, gid uint32) error {
 		return f.fail("chown stat", err)
 	}
 	newUID, newGID := int64(uid), int64(gid)
+	// An id equal to the owner a cached stat showed the client is the one
+	// chown or chgrp left alone, even if the owner changed since that listing.
+	if servedUID, servedGID, ok := f.servedOwner(loc); ok {
+		if servedUID == uid {
+			newUID = -1
+		}
+		if servedGID == gid {
+			newGID = -1
+		}
+	}
 	if e.HasOwner {
 		if e.UID == uid {
 			newUID = -1
@@ -153,9 +163,9 @@ func (f *FS) chown(ctx context.Context, p string, uid, gid uint32) error {
 		if e.GID == gid {
 			newGID = -1
 		}
-		if newUID < 0 && newGID < 0 {
-			return nil
-		}
+	}
+	if newUID < 0 && newGID < 0 {
+		return nil
 	}
 	defer f.forget(loc)
 	return f.fail("chown", files.Chown(ctx, loc.rest, newUID, newGID))
