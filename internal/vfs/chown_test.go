@@ -95,7 +95,8 @@ func TestChownRefusals(t *testing.T) {
 }
 
 // chgrp after a listing must not put back an owner that changed since: the
-// uid OpenSSH sends back is the stale one the cached stat showed it.
+// uid OpenSSH sends back is the stale one the cached stat showed it. The
+// request is ambiguous, so it fails, and the retry (with a fresh stat) works.
 func TestChgrpKeepsOwnerChangedAfterListing(t *testing.T) {
 	fx := newFixture(t, nil, Options{}, testServers)
 	fx.api.seedDir(testNS, "survival", "/world")
@@ -114,12 +115,48 @@ func TestChgrpKeepsOwnerChangedAfterListing(t *testing.T) {
 		t.Fatalf("stat not answered from the listing: %#v", listNames(t, l)[0].Sys())
 	}
 	// "chgrp 1000 level.dat" sends the uid it was shown.
-	if err := fx.fs.Filecmd(chownReq("/survival/world/level.dat", 65532, 1000)); err != nil {
-		t.Fatalf("chgrp: %v", err)
+	if err := fx.fs.Filecmd(chownReq("/survival/world/level.dat", 65532, 1000)); !errors.Is(err, sftp.ErrSSHFxFailure) {
+		t.Fatalf("ambiguous chgrp err = %v, want failure", err)
+	}
+	if chowns := fx.api.snapshot().chowns; len(chowns) != 0 {
+		t.Fatalf("ambiguous chgrp sent %v", chowns)
+	}
+	// The retry stats the current owner and sends it back.
+	l, err = fx.fs.Filelist(opReq("Stat", "/survival/world/level.dat"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st, ok := listNames(t, l)[0].Sys().(*syscall.Stat_t); !ok || st.Uid != 1000 {
+		t.Fatalf("retry stat still cached: %#v", listNames(t, l)[0].Sys())
+	}
+	if err := fx.fs.Filecmd(chownReq("/survival/world/level.dat", 1000, 1000)); err != nil {
+		t.Fatalf("chgrp retry: %v", err)
 	}
 	chowns := fx.api.snapshot().chowns
 	if len(chowns) != 1 || chowns[0].Has("uid") || chowns[0].Get("gid") != "1000" {
 		t.Fatalf("chown calls = %v, want only gid=1000", chowns)
+	}
+}
+
+// chown back to the listed owner after another session changed it is the same
+// ambiguous request: it fails instead of reporting success without a change.
+func TestChownToListedOwnerAfterChangeFails(t *testing.T) {
+	fx := newFixture(t, nil, Options{}, testServers)
+	fx.api.seedDir(testNS, "survival", "/world")
+	fx.api.seedFile(testNS, "survival", "/world/level.dat", []byte("x"))
+	fx.api.setOwner(testNS, "survival", "/world/level.dat", 1000, 65532)
+	if _, err := fx.fs.Filelist(opReq("List", "/survival/world")); err != nil {
+		t.Fatal(err)
+	}
+	fx.api.setOwner(testNS, "survival", "/world/level.dat", 65532, 65532)
+	if _, err := fx.fs.Filelist(opReq("Stat", "/survival/world/level.dat")); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.fs.Filecmd(chownReq("/survival/world/level.dat", 1000, 65532)); !errors.Is(err, sftp.ErrSSHFxFailure) {
+		t.Fatalf("ambiguous chown err = %v, want failure", err)
+	}
+	if chowns := fx.api.snapshot().chowns; len(chowns) != 0 {
+		t.Fatalf("ambiguous chown sent %v", chowns)
 	}
 }
 

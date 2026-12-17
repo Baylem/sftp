@@ -146,15 +146,15 @@ func (f *FS) chown(ctx context.Context, p string, uid, gid uint32) error {
 		return f.fail("chown stat", err)
 	}
 	newUID, newGID := int64(uid), int64(gid)
-	// An id equal to the owner a cached stat showed the client is the one
-	// chown or chgrp left alone, even if the owner changed since that listing.
-	if servedUID, servedGID, ok := f.servedOwner(loc); ok {
-		if servedUID == uid {
-			newUID = -1
-		}
-		if servedGID == gid {
-			newGID = -1
-		}
+	// OpenSSH chown and chgrp send back the id they leave alone as the stat
+	// showed it. When that stat came from the listing cache and the owner has
+	// changed since, an id equal to the shown one may be either the one left
+	// alone or one the user asked for: refuse rather than guess. The entry is
+	// dropped from the cache, so a retry stats the current owner and works.
+	if servedUID, servedGID, ok := f.servedOwner(loc); ok && e.HasOwner &&
+		((servedUID == uid && e.UID != uid) || (servedGID == gid && e.GID != gid)) {
+		f.forget(loc)
+		return sftp.ErrSSHFxFailure
 	}
 	if e.HasOwner {
 		if e.UID == uid {
