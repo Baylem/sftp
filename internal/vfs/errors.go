@@ -52,6 +52,8 @@ func toSFTP(err error) error {
 		return failure("bad offset")
 	case errors.Is(err, apiclient.ErrBusy):
 		return failure("server busy, try again")
+	case errors.Is(err, apiclient.ErrUnsupported):
+		return sftp.ErrSSHFxOpUnsupported
 	case errors.Is(err, apiclient.ErrUnavailable):
 		return failure("server not available, try again")
 	default:
