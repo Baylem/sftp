@@ -172,7 +172,7 @@ func TestEditWriteStatusMapping(t *testing.T) {
 	}
 	for _, c := range cases {
 		status := c.status
-		cl := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		cl := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
 			http.Error(w, "refused", status)
 		})
 		err := editFor(cl).WriteAt(context.Background(), []byte("x"), 0)
@@ -204,7 +204,9 @@ func TestEditReadAtReturnsEOFAtEnd(t *testing.T) {
 		if n != c.wantN {
 			t.Errorf("%s: n = %d, want %d", c.name, n, c.wantN)
 		}
-		if c.wantEOF != (err == io.EOF) || (!c.wantEOF && err != nil) {
+		// io.ReaderAt callers expect io.EOF itself, not a wrapped copy.
+		isEOF := errors.Is(err, io.EOF) && errors.Unwrap(err) == nil
+		if c.wantEOF != isEOF || (!c.wantEOF && err != nil) {
 			t.Errorf("%s: err = %v, want EOF=%v", c.name, err, c.wantEOF)
 		}
 		got := rc.last(t)
