@@ -125,7 +125,8 @@ func (f *FS) setstatPath(ctx context.Context, p string, flags uint32, attrs []by
 		}
 		return nil
 	}
-	if loc.kind == kindServer && (a.size != nil || a.mode != nil) {
+	serverFolder := loc.kind == kindServer || (loc.kind == kindRemote && (loc.rest == "/" || loc.rest == ""))
+	if serverFolder && (a.size != nil || a.mode != nil) {
 		// The server's own folder is the game's data root: a mode change
 		// could lock the game out of it, and it has no size.
 		return sftp.ErrSSHFxPermissionDenied
