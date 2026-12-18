@@ -30,6 +30,11 @@ func TestOwnerAttrs(t *testing.T) {
 	if _, _, ok := ownerAttrs(attrUIDGID, blob[:7]); ok {
 		t.Fatal("short blob accepted")
 	}
+	// A size above the signed 64-bit range is malformed, so no owner is read.
+	huge := append([]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, blob[8:]...)
+	if _, _, ok := ownerAttrs(attrSize|attrUIDGID, huge); ok {
+		t.Fatal("size above MaxInt64 accepted")
+	}
 }
 
 func TestStatReportsOwner(t *testing.T) {

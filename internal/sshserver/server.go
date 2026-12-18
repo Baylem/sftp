@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/GameplanePanel/gameplane/sftp/internal/apiclient"
+	"github.com/GameplanePanel/gameplane/sftp/internal/sftpext"
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 )
@@ -506,7 +507,7 @@ func (s *Server) handle(ctx context.Context, raw net.Conn, releasePreAuth func()
 		go func() {
 			defer channels.Done()
 			defer st.channels.Add(-1)
-			s.serveSession(nc, st)
+			s.serveSession(ctx, nc, st)
 		}()
 	}
 	channels.Wait()
@@ -643,7 +644,7 @@ func (s *Server) loginFailed(user, remote string, err error) {
 
 // serveSession handles one session channel. Only one sftp subsystem may run
 // per connection. shell and exec are refused and the channel is closed.
-func (s *Server) serveSession(nc ssh.NewChannel, st *connState) {
+func (s *Server) serveSession(ctx context.Context, nc ssh.NewChannel, st *connState) {
 	ch, reqs, err := nc.Accept()
 	if err != nil {
 		return
@@ -681,7 +682,7 @@ func (s *Server) serveSession(nc ssh.NewChannel, st *connState) {
 			sftpDone.Add(1)
 			go func() {
 				defer sftpDone.Done()
-				s.serveSFTP(ch, st)
+				s.serveSFTP(ctx, ch, st)
 			}()
 		case "shell", "exec":
 			_ = req.Reply(false, nil)
@@ -704,12 +705,33 @@ func subsystemName(payload []byte) (string, bool) {
 	return p.Name, true
 }
 
-func (s *Server) serveSFTP(ch ssh.Channel, st *connState) {
-	srv := sftp.NewRequestServer(ch, s.hf(st.sess, st.user))
+func (s *Server) serveSFTP(ctx context.Context, ch ssh.Channel, st *connState) {
+	h := s.hf(st.sess, st.user)
+	ext, ok := h.FileCmd.(interface{ Ext() sftpext.Handler })
+	if !ok {
+		srv := sftp.NewRequestServer(ch, h, sftp.WithRSMaxTxPacket(sftpext.MaxReadLen))
+		if err := srv.Serve(); err != nil && !errors.Is(err, io.EOF) {
+			s.log.Debug("sftp subsystem ended", "user", st.user, "err", err)
+		}
+		_ = srv.Close()
+		return
+	}
+	// The extension layer answers the OpenSSH extensions pkg/sftp lacks and
+	// passes everything else to the request server.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	sess := sftpext.New(ctx, ch, ext.Ext())
+	srv := sftp.NewRequestServer(sess.Inner(), h, sftp.WithRSMaxTxPacket(sftpext.MaxReadLen))
+	done := make(chan error, 1)
+	go func() { done <- sess.Run() }()
 	if err := srv.Serve(); err != nil && !errors.Is(err, io.EOF) {
 		s.log.Debug("sftp subsystem ended", "user", st.user, "err", err)
 	}
 	_ = srv.Close()
+	cancel()
+	if err := <-done; err != nil && !errors.Is(err, io.EOF) {
+		s.log.Debug("sftp extension layer ended", "user", st.user, "err", err)
+	}
 }
 
 // checkLoop asks the API every CheckInterval which session tokens were

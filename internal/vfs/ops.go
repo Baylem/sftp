@@ -2,15 +2,14 @@ package vfs
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 
 	"github.com/GameplanePanel/gameplane/sftp/internal/apiclient"
 	"github.com/pkg/sftp"
 )
 
-// Filelist serves List (directory listing) and Stat requests. Readlink is not
-// supported.
+// Filelist serves List (directory listing) and Stat requests. Readlink goes
+// to Readlink.
 func (f *FS) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
 	ctx := r.Context()
 	switch r.Method {
@@ -25,33 +24,31 @@ func (f *FS) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
 		}
 		return infosToLister(infos), nil
 	case "Stat":
-		return f.stat(ctx, r.Filepath)
+		return f.stat(ctx, r.Filepath, true)
 	default:
 		return nil, sftp.ErrSSHFxOpUnsupported
 	}
 }
 
-// Lstat answers Lstat requests. Symlinks are reported as themselves, which is
-// what the API's stat does.
+// Lstat answers Lstat requests: a symbolic link is reported as itself.
 func (f *FS) Lstat(r *sftp.Request) (sftp.ListerAt, error) {
-	return f.stat(r.Context(), r.Filepath)
+	return f.stat(r.Context(), r.Filepath, false)
 }
 
-// stat returns a one-entry lister for p.
-func (f *FS) stat(ctx context.Context, p string) (sftp.ListerAt, error) {
+// stat returns a one-entry lister for p; follow answers for a link's target.
+func (f *FS) stat(ctx context.Context, p string, follow bool) (sftp.ListerAt, error) {
 	loc, err := f.resolve(ctx, p)
 	if err != nil {
 		return nil, err
 	}
-	info, err := f.statLocation(ctx, loc)
+	info, err := f.statLocation(ctx, loc, follow)
 	if err != nil {
 		return nil, err
 	}
 	return listerAt{info}, nil
 }
 
-// Filecmd handles Setstat, Rename, Mkdir, Rmdir and Remove. Link, Symlink and
-// Readlink are refused.
+// Filecmd handles Setstat, Rename, Mkdir, Rmdir, Remove, Symlink and Link.
 func (f *FS) Filecmd(r *sftp.Request) error {
 	ctx := r.Context()
 	switch r.Method {
@@ -65,6 +62,11 @@ func (f *FS) Filecmd(r *sftp.Request) error {
 		return f.rmdir(ctx, r.Filepath)
 	case "Remove":
 		return f.remove(ctx, r.Filepath)
+	case "Symlink":
+		// pkg/sftp: Filepath is the link's target as sent, Target the new link.
+		return f.symlink(ctx, r.Target, r.Filepath)
+	case "Link":
+		return f.link(ctx, r.Target, r.Filepath)
 	default:
 		return sftp.ErrSSHFxOpUnsupported
 	}
@@ -74,60 +76,6 @@ func (f *FS) Filecmd(r *sftp.Request) error {
 // replaces an existing target.
 func (f *FS) PosixRename(r *sftp.Request) error {
 	return f.rename(r.Context(), r.Filepath, r.Target, true)
-}
-
-// SSH_FILEXFER_ATTR_* bits of a Setstat request's attribute flags.
-const (
-	attrFlagSize   = 0x00000001
-	attrFlagUIDGID = 0x00000002
-)
-
-// setstat accepts mode and time changes as no-ops, after checking the path
-// exists. Owner changes (chown, chgrp) go to the API's chown, which allows
-// only the game's ids and the agent's own; truncation through attributes is
-// refused.
-//
-// The attribute flags come from r.Flags: for Setstat (and Fsetstat) pkg/sftp
-// stores the packet's attribute flags there. r.AttrFlags() reads a private
-// copy that only the library's own packet decoding fills since v1.13.13, so
-// the owner is read from r.Attrs here too.
-func (f *FS) setstat(ctx context.Context, r *sftp.Request) error {
-	if r.Flags&attrFlagSize != 0 {
-		return sftp.ErrSSHFxOpUnsupported
-	}
-	if r.Flags&attrFlagUIDGID != 0 {
-		uid, gid, ok := ownerAttrs(r.Flags, r.Attrs)
-		if !ok {
-			// No ids in the request: nothing to change, refuse it.
-			return sftp.ErrSSHFxPermissionDenied
-		}
-		return f.chown(ctx, r.Filepath, uid, gid)
-	}
-	loc, err := f.resolve(ctx, r.Filepath)
-	if err != nil {
-		return err
-	}
-	if loc.virtual() {
-		return nil
-	}
-	if _, err := f.filesFor(loc).Stat(ctx, loc.rest); err != nil {
-		return f.fail("setstat", err)
-	}
-	return nil
-}
-
-// ownerAttrs reads the uid and gid of a setstat attribute blob. The blob
-// starts after the flags word: the size (8 bytes) comes first when set, then
-// uid and gid (4 bytes each).
-func ownerAttrs(flags uint32, attrs []byte) (uid, gid uint32, ok bool) {
-	off := 0
-	if flags&attrFlagSize != 0 {
-		off = 8
-	}
-	if len(attrs) < off+8 {
-		return 0, 0, false
-	}
-	return binary.BigEndian.Uint32(attrs[off:]), binary.BigEndian.Uint32(attrs[off+4:]), true
 }
 
 // chown sets the owner and/or group of one entry. OpenSSH sends both ids,
@@ -141,7 +89,7 @@ func (f *FS) chown(ctx context.Context, p string, uid, gid uint32) error {
 		return err
 	}
 	files := f.filesFor(loc)
-	e, err := files.Stat(ctx, loc.rest)
+	e, err := files.StatFollow(ctx, loc.rest)
 	if err != nil {
 		return f.fail("chown stat", err)
 	}
