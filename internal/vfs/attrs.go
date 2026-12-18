@@ -150,7 +150,7 @@ func (f *FS) setstatPath(ctx context.Context, p string, flags uint32, attrs []by
 	if !has {
 		if !a.hasOwner && a.size == nil {
 			// Nothing to change: answer like a stat would.
-			if _, err := f.filesFor(loc).Stat(ctx, loc.rest); err != nil {
+			if _, err := f.filesFor(loc).StatFollow(ctx, loc.rest); err != nil {
 				return f.fail("setstat", err)
 			}
 		}

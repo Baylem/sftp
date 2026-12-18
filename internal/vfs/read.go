@@ -27,7 +27,7 @@ func (f *FS) Fileread(r *sftp.Request) (io.ReaderAt, error) {
 		return nil, failure("too many concurrent transfers")
 	}
 	files := f.filesFor(loc)
-	e, err := files.Stat(ctx, loc.rest)
+	e, err := files.StatFollow(ctx, loc.rest)
 	if err != nil {
 		release()
 		return nil, f.fail("read stat", err)

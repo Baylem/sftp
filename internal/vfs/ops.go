@@ -89,7 +89,7 @@ func (f *FS) chown(ctx context.Context, p string, uid, gid uint32) error {
 		return err
 	}
 	files := f.filesFor(loc)
-	e, err := files.Stat(ctx, loc.rest)
+	e, err := files.StatFollow(ctx, loc.rest)
 	if err != nil {
 		return f.fail("chown stat", err)
 	}

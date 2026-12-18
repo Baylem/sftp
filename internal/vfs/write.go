@@ -40,7 +40,7 @@ func (f *FS) openWriter(r *sftp.Request) (*writer, error) {
 	files := f.filesFor(loc)
 	exists := true
 	var size int64
-	e, err := files.Stat(ctx, loc.rest)
+	e, err := files.StatFollow(ctx, loc.rest)
 	switch {
 	case errors.Is(err, apiclient.ErrNotFound):
 		exists = false
