@@ -192,7 +192,7 @@ func splitParts(clean string) []string {
 var reservedPrefixes = []string{
 	".gameplane",
 	".write-", ".create-", ".upload-", ".stream-", ".edit-",
-	".archive-", ".manifest-", ".ex-",
+	".archive-", ".manifest-", ".ex-", ".up-", ".dl-",
 }
 
 // reservedName reports whether one path component is reserved.
