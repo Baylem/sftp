@@ -38,8 +38,7 @@ func (x extHandler) StatVFS(ctx context.Context, p string) (*sftp.StatVFS, error
 }
 
 // Lsetstat is setstat on the entry itself: a symbolic link at the end of the
-// path is changed, not its target (the agent's nofollow). An owner change
-// still goes to chown, which follows the link.
+// path is changed, not its target (the agent's nofollow), its owner included.
 func (x extHandler) Lsetstat(ctx context.Context, p string, flags uint32, attrs []byte) error {
 	return x.f.setstatPath(ctx, p, flags, attrs, true)
 }
