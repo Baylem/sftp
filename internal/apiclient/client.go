@@ -589,7 +589,20 @@ func (f *Files) Mkdir(ctx context.Context, path string) error {
 // ErrPermission, otherwise) and answers 501 (ErrUnsupported) where chown is
 // off.
 func (f *Files) Chown(ctx context.Context, path string, uid, gid int64) error {
+	return f.chown(ctx, path, uid, gid, false)
+}
+
+// ChownLink is Chown on a symbolic link itself (SFTP lsetstat): the agent
+// changes the link's owner and leaves its target alone.
+func (f *Files) ChownLink(ctx context.Context, path string, uid, gid int64) error {
+	return f.chown(ctx, path, uid, gid, true)
+}
+
+func (f *Files) chown(ctx context.Context, path string, uid, gid int64, nofollow bool) error {
 	q := url.Values{"path": {path}}
+	if nofollow {
+		q.Set("nofollow", "true")
+	}
 	if uid >= 0 {
 		q.Set("uid", strconv.FormatInt(uid, 10))
 	}
