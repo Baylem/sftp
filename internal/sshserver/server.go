@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -354,6 +355,7 @@ func (s *Server) Revoke(tok string) {
 	if st == nil || !st.revoked.CompareAndSwap(false, true) {
 		return
 	}
+	st.setCloseReason(closeRefused)
 	s.log.Info("session refused by the API; connection closed", "user", st.user)
 	s.metrics.revoked()
 	_ = st.sconn.Close()
@@ -405,6 +407,25 @@ type connState struct {
 	// time the session can still be valid without a new confirmation.
 	ttl        time.Duration
 	validUntil atomic.Int64
+	// closeReason is set by the code that closes the connection on purpose,
+	// so the close log line can say why. Only the first reason is kept.
+	closeReason atomic.Pointer[string]
+}
+
+// Reasons logged when an authenticated connection closes.
+const (
+	closeRevoked     = "revoked"
+	closeUnconfirmed = "not confirmed by the API"
+	closeRefused     = "refused by the API"
+	closeIdle        = "idle timeout"
+	closeShutdown    = "server shutdown"
+	closeClient      = "client closed"
+)
+
+// setCloseReason records why the server is closing the connection, unless a
+// reason is already recorded.
+func (st *connState) setCloseReason(reason string) {
+	st.closeReason.CompareAndSwap(nil, &reason)
 }
 
 // confirm records that the API reported the session valid at t.
@@ -464,7 +485,10 @@ func (s *Server) handle(ctx context.Context, raw net.Conn, releasePreAuth func()
 	s.metrics.sessionOpened()
 	defer s.metrics.sessionClosed()
 	s.log.Info("ssh session opened", "user", st.user, "remote", remote)
-	defer s.log.Info("ssh session closed", "user", st.user, "remote", remote)
+	defer func() {
+		s.log.Info("ssh session closed", "user", st.user, "remote", remote,
+			"reason", s.closeReason(st, dc), "duration", time.Since(now).Round(time.Second).String())
+	}()
 
 	go ssh.DiscardRequests(reqs)
 	var channels sync.WaitGroup
@@ -736,6 +760,7 @@ func (s *Server) checkOnce(ctx context.Context) {
 		if st == nil || !st.revoked.CompareAndSwap(false, true) {
 			continue
 		}
+		st.setCloseReason(closeRevoked)
 		s.log.Info("session revoked", "user", st.user)
 		s.metrics.revoked()
 		_ = st.sconn.Close()
@@ -768,6 +793,7 @@ func (s *Server) expireStale(now time.Time) {
 		if !st.revoked.CompareAndSwap(false, true) {
 			continue
 		}
+		st.setCloseReason(closeUnconfirmed)
 		s.log.Info("session not confirmed by the API; connection closed", "user", st.user)
 		s.metrics.unconfirmed()
 		_ = st.sconn.Close()
@@ -782,16 +808,48 @@ type deadlineConn struct {
 	net.Conn
 	idle atomic.Int64
 	hard atomic.Int64
+	// timedOut is set once a read or write failed because the deadline
+	// passed, which after login means the idle timeout.
+	timedOut atomic.Bool
 }
 
 func (c *deadlineConn) Read(p []byte) (int, error) {
 	c.touch()
-	return c.Conn.Read(p)
+	n, err := c.Conn.Read(p)
+	c.noteTimeout(err)
+	return n, err
 }
 
 func (c *deadlineConn) Write(p []byte) (int, error) {
 	c.touch()
-	return c.Conn.Write(p)
+	n, err := c.Conn.Write(p)
+	c.noteTimeout(err)
+	return n, err
+}
+
+func (c *deadlineConn) noteTimeout(err error) {
+	if err != nil && errors.Is(err, os.ErrDeadlineExceeded) {
+		c.timedOut.Store(true)
+	}
+}
+
+// closeReason says why an authenticated connection ended: a reason the
+// server recorded when it closed the connection, else the idle timeout,
+// else a server shutdown, else the client.
+func (s *Server) closeReason(st *connState, dc *deadlineConn) string {
+	if r := st.closeReason.Load(); r != nil {
+		return *r
+	}
+	if dc.timedOut.Load() {
+		return closeIdle
+	}
+	s.mu.Lock()
+	closing := s.closing
+	s.mu.Unlock()
+	if closing {
+		return closeShutdown
+	}
+	return closeClient
 }
 
 func (c *deadlineConn) touch() {
