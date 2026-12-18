@@ -1,6 +1,7 @@
 package apiclient
 
 import (
+	"errors"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -139,10 +140,10 @@ func (e *Edit) ReadAt(ctx context.Context, p []byte, offset int64) (int, error) 
 	}
 	defer func() { _ = resp.Body.Close() }()
 	n, err := io.ReadFull(resp.Body, p)
-	switch err {
-	case nil:
+	switch {
+	case err == nil:
 		return n, nil
-	case io.EOF, io.ErrUnexpectedEOF:
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
 		return n, io.EOF
 	default:
 		return n, &Error{Op: "editread", Msg: err.Error(), Err: ErrUnavailable}
