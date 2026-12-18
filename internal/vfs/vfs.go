@@ -126,6 +126,7 @@ var (
 	_ sftp.LstatFileLister      = (*FS)(nil)
 	_ sftp.OpenFileWriter       = (*FS)(nil)
 	_ sftp.NameLookupFileLister = (*FS)(nil)
+	_ sftp.ReadlinkFileLister   = (*FS)(nil)
 	_ sftp.StatVFSFileCmder     = (*FS)(nil)
 	_ sftp.WriterAtReaderAt     = (*writer)(nil)
 	_ sftp.TransferError        = (*writer)(nil)
@@ -184,11 +185,31 @@ func splitParts(clean string) []string {
 	return strings.Split(trimmed, "/")
 }
 
-// hiddenPath reports whether any component of the clean path starts with a
-// dot. Such files are never listed, read or written through SFTP.
+// reservedPrefixes name the entries the agent keeps for itself: Gameplane's
+// own state and the temporary files of writes in progress. They match the
+// agent's list (agent/internal/files/follow_linux.go in Gameplane). Other
+// dotfiles are ordinary files.
+var reservedPrefixes = []string{
+	".gameplane",
+	".write-", ".create-", ".upload-", ".stream-", ".edit-",
+	".archive-", ".manifest-", ".ex-",
+}
+
+// reservedName reports whether one path component is reserved.
+func reservedName(name string) bool {
+	for _, p := range reservedPrefixes {
+		if strings.HasPrefix(name, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// hiddenPath reports whether any component of the clean path is reserved.
+// Such entries are never listed, read or written through SFTP.
 func hiddenPath(clean string) bool {
 	for _, part := range splitParts(clean) {
-		if strings.HasPrefix(part, ".") {
+		if reservedName(part) {
 			return true
 		}
 	}
@@ -343,8 +364,10 @@ func (f *FS) virtualInfo(name string) fileInfo {
 	return fileInfo{name: name, mode: fs.ModeDir | 0o755, modTime: f.started}
 }
 
-// statLocation answers a stat for a location. Virtual nodes never call the API.
-func (f *FS) statLocation(ctx context.Context, loc location) (fileInfo, error) {
+// statLocation answers a stat for a location. Virtual nodes never call the
+// API. With follow, a symbolic link answers for its target (stat); without,
+// for itself (lstat).
+func (f *FS) statLocation(ctx context.Context, loc location, follow bool) (fileInfo, error) {
 	switch loc.kind {
 	case kindRoot:
 		return f.virtualInfo("/"), nil
@@ -355,11 +378,15 @@ func (f *FS) statLocation(ctx context.Context, loc location) (fileInfo, error) {
 	case kindServer:
 		return f.virtualInfo(loc.server), nil
 	default:
-		if info, ok := f.serveCached(loc); ok {
+		if info, ok := f.serveCached(loc); ok && (!follow || info.mode&fs.ModeSymlink == 0) {
 			return info, nil
 		}
 		f.servedFresh(loc)
-		e, err := f.filesFor(loc).Stat(ctx, loc.rest)
+		stat := f.filesFor(loc).Stat
+		if follow {
+			stat = f.filesFor(loc).StatFollow
+		}
+		e, err := stat(ctx, loc.rest)
 		if w := f.writerFor(loc); w != nil && errors.Is(err, apiclient.ErrNotFound) {
 			// A new file open for writing here exists for this connection
 			// before its commit, as a local file would.
@@ -436,7 +463,7 @@ func (f *FS) listLocation(ctx context.Context, loc location) ([]fileInfo, error)
 		out := make([]fileInfo, 0, len(entries))
 		for _, e := range entries {
 			info := entryInfo(e)
-			if strings.HasPrefix(info.name, ".") {
+			if reservedName(info.name) {
 				continue
 			}
 			out = append(out, info)

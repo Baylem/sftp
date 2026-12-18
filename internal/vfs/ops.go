@@ -8,8 +8,8 @@ import (
 	"github.com/pkg/sftp"
 )
 
-// Filelist serves List (directory listing) and Stat requests. Readlink is not
-// supported.
+// Filelist serves List (directory listing) and Stat requests. Readlink goes
+// to Readlink.
 func (f *FS) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
 	ctx := r.Context()
 	switch r.Method {
@@ -24,33 +24,31 @@ func (f *FS) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
 		}
 		return infosToLister(infos), nil
 	case "Stat":
-		return f.stat(ctx, r.Filepath)
+		return f.stat(ctx, r.Filepath, true)
 	default:
 		return nil, sftp.ErrSSHFxOpUnsupported
 	}
 }
 
-// Lstat answers Lstat requests. Symlinks are reported as themselves, which is
-// what the API's stat does.
+// Lstat answers Lstat requests: a symbolic link is reported as itself.
 func (f *FS) Lstat(r *sftp.Request) (sftp.ListerAt, error) {
-	return f.stat(r.Context(), r.Filepath)
+	return f.stat(r.Context(), r.Filepath, false)
 }
 
-// stat returns a one-entry lister for p.
-func (f *FS) stat(ctx context.Context, p string) (sftp.ListerAt, error) {
+// stat returns a one-entry lister for p; follow answers for a link's target.
+func (f *FS) stat(ctx context.Context, p string, follow bool) (sftp.ListerAt, error) {
 	loc, err := f.resolve(ctx, p)
 	if err != nil {
 		return nil, err
 	}
-	info, err := f.statLocation(ctx, loc)
+	info, err := f.statLocation(ctx, loc, follow)
 	if err != nil {
 		return nil, err
 	}
 	return listerAt{info}, nil
 }
 
-// Filecmd handles Setstat, Rename, Mkdir, Rmdir and Remove. Link, Symlink and
-// Readlink are refused.
+// Filecmd handles Setstat, Rename, Mkdir, Rmdir, Remove, Symlink and Link.
 func (f *FS) Filecmd(r *sftp.Request) error {
 	ctx := r.Context()
 	switch r.Method {
@@ -64,6 +62,11 @@ func (f *FS) Filecmd(r *sftp.Request) error {
 		return f.rmdir(ctx, r.Filepath)
 	case "Remove":
 		return f.remove(ctx, r.Filepath)
+	case "Symlink":
+		// pkg/sftp: Filepath is the link's target as sent, Target the new link.
+		return f.symlink(ctx, r.Target, r.Filepath)
+	case "Link":
+		return f.link(ctx, r.Target, r.Filepath)
 	default:
 		return sftp.ErrSSHFxOpUnsupported
 	}
