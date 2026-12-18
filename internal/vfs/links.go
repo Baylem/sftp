@@ -3,14 +3,19 @@ package vfs
 import (
 	"context"
 	"errors"
+	"path"
+	"path/filepath"
+	"strings"
 
 	"github.com/GameplanePanel/gameplane/sftp/internal/apiclient"
 	"github.com/pkg/sftp"
 )
 
-// symlink creates the link p pointing to target. The target is stored as
-// given; the agent resolves it inside the server's folder whenever it
-// follows it, so "/x" means the server's own /x.
+// symlink creates the link p pointing to target. A relative target is
+// stored as given. An absolute target is an SFTP path: it must name a place
+// in the same server and is stored relative to the link's folder, because
+// the game reads links as plain paths in its own container. The agent
+// refuses a target that would leave the server's folder.
 func (f *FS) symlink(ctx context.Context, p, target string) error {
 	loc, err := f.resolveWrite(ctx, p)
 	if err != nil {
@@ -18,6 +23,20 @@ func (f *FS) symlink(ctx context.Context, p, target string) error {
 	}
 	if target == "" {
 		return sftp.ErrSSHFxBadMessage
+	}
+	if strings.HasPrefix(target, "/") {
+		dst, err := f.resolve(ctx, target)
+		if err != nil {
+			return err
+		}
+		if !dst.sameServer(loc) {
+			return sftp.ErrSSHFxOpUnsupported
+		}
+		rel, err := filepath.Rel(path.Dir("/"+loc.rest), "/"+dst.rest)
+		if err != nil {
+			return sftp.ErrSSHFxBadMessage
+		}
+		target = filepath.ToSlash(rel)
 	}
 	defer f.forget(loc)
 	return f.fail("symlink", f.filesFor(loc).Symlink(ctx, loc.rest, target))

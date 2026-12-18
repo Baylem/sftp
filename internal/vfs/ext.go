@@ -37,10 +37,11 @@ func (x extHandler) StatVFS(ctx context.Context, p string) (*sftp.StatVFS, error
 	return x.f.statVFS(ctx, p)
 }
 
-// Lsetstat is setstat on the entry itself: the agent never follows a
-// symlink when it changes attributes.
+// Lsetstat is setstat on the entry itself: a symbolic link at the end of the
+// path is changed, not its target (the agent's nofollow). An owner change
+// still goes to chown, which follows the link.
 func (x extHandler) Lsetstat(ctx context.Context, p string, flags uint32, attrs []byte) error {
-	return x.f.setstatPath(ctx, p, flags, attrs)
+	return x.f.setstatPath(ctx, p, flags, attrs, true)
 }
 
 // CopyData copies a range of src into dst, a file open for writing on this

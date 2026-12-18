@@ -18,10 +18,13 @@ type Attrs struct {
 	Atime *time.Time
 	Mtime *time.Time
 	Size  *int64
+	// NoFollow changes a symbolic link itself instead of its target.
+	NoFollow bool
 }
 
-// SetAttr changes the mode, times and/or size of one entry. The agent never
-// follows a symlink and keeps a folder's setgid bit.
+// SetAttr changes the mode, times and/or size of one entry. The agent follows
+// a symbolic link at the end of path (inside the data root) unless NoFollow
+// is set, and keeps a folder's setgid bit.
 func (f *Files) SetAttr(ctx context.Context, path string, a Attrs) error {
 	q := url.Values{"path": {path}}
 	if a.Mode != nil {
@@ -35,6 +38,9 @@ func (f *Files) SetAttr(ctx context.Context, path string, a Attrs) error {
 	}
 	if a.Size != nil {
 		q.Set("size", strconv.FormatInt(*a.Size, 10))
+	}
+	if a.NoFollow {
+		q.Set("nofollow", "true")
 	}
 	return f.c.exec(ctx, "setattr", http.MethodPost, f.endpoint("setattr"), f.token, f.query(q), nil)
 }

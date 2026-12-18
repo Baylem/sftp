@@ -104,11 +104,13 @@ func (a setAttrs) apiAttrs() (apiclient.Attrs, bool) {
 // The attribute flags come from r.Flags: for Setstat (and Fsetstat) pkg/sftp
 // stores the packet's attribute flags there.
 func (f *FS) setstat(ctx context.Context, r *sftp.Request) error {
-	return f.setstatPath(ctx, r.Filepath, r.Flags, r.Attrs)
+	return f.setstatPath(ctx, r.Filepath, r.Flags, r.Attrs, false)
 }
 
-// setstatPath is setstat for a path and a raw attribute block.
-func (f *FS) setstatPath(ctx context.Context, p string, flags uint32, attrs []byte) error {
+// setstatPath is setstat for a path and a raw attribute block. With nofollow
+// (lsetstat) a symbolic link at the end of p is changed itself, not its
+// target.
+func (f *FS) setstatPath(ctx context.Context, p string, flags uint32, attrs []byte, nofollow bool) error {
 	a, ok := parseAttrs(flags, attrs)
 	if !ok {
 		return sftp.ErrSSHFxBadMessage
@@ -123,8 +125,14 @@ func (f *FS) setstatPath(ctx context.Context, p string, flags uint32, attrs []by
 		}
 		return nil
 	}
+	if loc.kind == kindServer && (a.size != nil || a.mode != nil) {
+		// The server's own folder is the game's data root: a mode change
+		// could lock the game out of it, and it has no size.
+		return sftp.ErrSSHFxPermissionDenied
+	}
 	api, has := a.apiAttrs()
-	if w := f.writerFor(loc); w != nil && has {
+	api.NoFollow = nofollow
+	if w := f.writerFor(loc); w != nil && has && !nofollow {
 		if err := w.setAttrs(api); err != nil {
 			return err
 		}
@@ -136,7 +144,7 @@ func (f *FS) setstatPath(ctx context.Context, p string, flags uint32, attrs []by
 		// The size first, on its own, so a later failure leaves no partial
 		// mode or times change.
 		defer f.forget(loc)
-		if err := f.fail("truncate", f.filesFor(loc).SetAttr(ctx, loc.rest, apiclient.Attrs{Size: a.size})); err != nil {
+		if err := f.fail("truncate", f.filesFor(loc).SetAttr(ctx, loc.rest, apiclient.Attrs{Size: a.size, NoFollow: nofollow})); err != nil {
 			return err
 		}
 		api.Size = nil
