@@ -108,36 +108,75 @@ func TestResolvePathTable(t *testing.T) {
 	}
 }
 
-func TestResolveRefusesUnknownAndHidden(t *testing.T) {
+func TestResolveRefusesUnknownAndReserved(t *testing.T) {
 	fx := newFixture(t, nil, Options{}, testServers)
 	ctx := context.Background()
-	for _, in := range []string{"../escape", "/unknown", "/survival/.secret", "/.hidden/x"} {
+	for _, in := range []string{"../escape", "/unknown", "/survival/.gameplane-x", "/survival/.upload-1", "/survival/d/.gameplane/x", "/.gameplane/x"} {
 		if _, err := fx.fs.resolve(ctx, in); !errors.Is(err, sftp.ErrSSHFxNoSuchFile) {
 			t.Errorf("resolve(%q) err = %v, want no such file", in, err)
 		}
 	}
+	// Plain dotfiles are ordinary names.
+	for in, rest := range map[string]string{"/survival/.secret": "/.secret", "/survival/d/.hidden/x": "/d/.hidden/x"} {
+		loc, err := fx.fs.resolve(ctx, in)
+		if err != nil || loc.kind != kindRemote || loc.rest != rest {
+			t.Errorf("resolve(%q) = %+v, %v; want remote %s", in, loc, err, rest)
+		}
+	}
 }
 
-func TestDotfilesHiddenFromListAndStat(t *testing.T) {
+func TestReservedNamesHiddenFromListAndStat(t *testing.T) {
 	fx := newFixture(t, nil, Options{}, testServers)
 	fx.api.seedFile(testNS, "survival", "/cfg/server.properties", []byte("a=1"))
 	fx.api.seedFile(testNS, "survival", "/cfg/.env", []byte("SECRET=1"))
+	fx.api.seedFile(testNS, "survival", "/cfg/.gameplane-mods.json", []byte("{}"))
+	fx.api.seedFile(testNS, "survival", "/cfg/.upload-9", []byte("tmp"))
 
 	lister, err := fx.fs.Filelist(opReq("List", "/survival/cfg"))
 	if err != nil {
 		t.Fatalf("list: %v", err)
 	}
-	if got := names(t, lister); !equalStrings(got, []string{"server.properties"}) {
-		t.Fatalf("listing = %v, want only server.properties", got)
+	if got := names(t, lister); !equalStrings(got, []string{".env", "server.properties"}) {
+		t.Fatalf("listing = %v, want .env and server.properties only", got)
 	}
-	if _, err := fx.fs.Filelist(opReq("Stat", "/survival/cfg/.env")); !errors.Is(err, sftp.ErrSSHFxNoSuchFile) {
-		t.Fatalf("stat dotfile err = %v, want no such file", err)
+	for _, p := range []string{"/survival/cfg/.gameplane-mods.json", "/survival/cfg/.upload-9"} {
+		if _, err := fx.fs.Filelist(opReq("Stat", p)); !errors.Is(err, sftp.ErrSSHFxNoSuchFile) {
+			t.Fatalf("stat %s err = %v, want no such file", p, err)
+		}
+		if _, err := fx.fs.Fileread(opReq("Get", p)); !errors.Is(err, sftp.ErrSSHFxNoSuchFile) {
+			t.Fatalf("read %s err = %v, want no such file", p, err)
+		}
+		if _, err := fx.fs.Filewrite(openReq(p, fxfWrite|fxfCreat)); !errors.Is(err, sftp.ErrSSHFxPermissionDenied) {
+			t.Fatalf("write %s err = %v, want permission denied", p, err)
+		}
 	}
-	if _, err := fx.fs.Fileread(opReq("Get", "/survival/cfg/.env")); !errors.Is(err, sftp.ErrSSHFxNoSuchFile) {
-		t.Fatalf("read dotfile err = %v, want no such file", err)
+	// The plain dotfile is an ordinary file: stat, read and write all work.
+	st, err := fx.fs.Filelist(opReq("Stat", "/survival/cfg/.env"))
+	if err != nil {
+		t.Fatalf("stat dotfile: %v", err)
 	}
-	if _, err := fx.fs.Filewrite(openReq("/survival/cfg/.env", fxfWrite|fxfCreat)); !errors.Is(err, sftp.ErrSSHFxPermissionDenied) {
-		t.Fatalf("write dotfile err = %v, want permission denied", err)
+	if got := listNames(t, st); len(got) != 1 || got[0].Name() != ".env" || got[0].Size() != 8 {
+		t.Fatalf("stat dotfile = %v, want .env of 8 bytes", got)
+	}
+	rd, err := fx.fs.Fileread(opReq("Get", "/survival/cfg/.env"))
+	if err != nil {
+		t.Fatalf("read dotfile: %v", err)
+	}
+	buf := make([]byte, 8)
+	if n, err := rd.ReadAt(buf, 0); n != 8 || (err != nil && !errors.Is(err, io.EOF)) || string(buf) != "SECRET=1" {
+		t.Fatalf("read dotfile = %q (%d, %v)", buf[:n], n, err)
+	}
+	closeOrFail(t, rd)
+	w, err := fx.fs.Filewrite(openReq("/survival/cfg/.new", fxfWrite|fxfCreat|fxfTrunc))
+	if err != nil {
+		t.Fatalf("write dotfile: %v", err)
+	}
+	if _, err := w.WriteAt([]byte("x"), 0); err != nil {
+		t.Fatalf("write dotfile data: %v", err)
+	}
+	closeOrFail(t, w)
+	if got, ok := fx.api.fileData(testNS, "survival", "/cfg/.new"); !ok || string(got) != "x" {
+		t.Fatalf("dotfile written = %q (%v), want x", got, ok)
 	}
 }
 
@@ -312,13 +351,16 @@ func TestListingSortedDirsFirstAndFiltered(t *testing.T) {
 	fx.api.seedFile(testNS, "survival", "/d/b.txt", []byte("b"))
 	fx.api.seedFile(testNS, "survival", "/d/a.txt", []byte("a"))
 	fx.api.seedFile(testNS, "survival", "/d/.hidden", []byte("h"))
+	fx.api.seedFile(testNS, "survival", "/d/.gameplane-state", []byte("s"))
+	fx.api.seedFile(testNS, "survival", "/d/.upload-1", []byte("u"))
 	fx.api.seedDir(testNS, "survival", "/d/zdir")
 
 	lister, err := fx.fs.Filelist(opReq("List", "/survival/d"))
 	if err != nil {
 		t.Fatalf("list: %v", err)
 	}
-	want := []string{"zdir", "a.txt", "b.txt"}
+	// A plain dotfile is listed like any file; reserved names are not.
+	want := []string{"zdir", ".hidden", "a.txt", "b.txt"}
 	if got := names(t, lister); !equalStrings(got, want) {
 		t.Fatalf("listing = %v, want %v", got, want)
 	}
@@ -345,7 +387,9 @@ func TestToSFTPMapping(t *testing.T) {
 		{"nil", nil, nil},
 		{"not found", &apiclient.Error{Status: 404, Err: apiclient.ErrNotFound}, sftp.ErrSSHFxNoSuchFile},
 		{"permission", &apiclient.Error{Status: 403, Err: apiclient.ErrPermission}, sftp.ErrSSHFxPermissionDenied},
-		{"bad request", &apiclient.Error{Status: 400, Err: apiclient.ErrBadRequest}, sftp.ErrSSHFxPermissionDenied},
+		{"bad request", &apiclient.Error{Status: 400, Err: apiclient.ErrBadRequest}, sftp.ErrSSHFxBadMessage},
+		{"refused dotfile", &apiclient.Error{Status: 400, Msg: "dotfile access denied", Err: apiclient.ErrBadRequest}, sftp.ErrSSHFxPermissionDenied},
+		{"refused path escape", &apiclient.Error{Status: 400, Msg: "path escapes root", Err: apiclient.ErrBadRequest}, sftp.ErrSSHFxPermissionDenied},
 		{"unauthorized", &apiclient.Error{Status: 401, Err: apiclient.ErrUnauthorized}, sftp.ErrSSHFxPermissionDenied},
 		{"exists", &apiclient.Error{Status: 409, Err: apiclient.ErrExists}, sftp.ErrSSHFxFailure},
 		{"no space", &apiclient.Error{Status: 507, Err: apiclient.ErrNoSpace}, sftp.ErrSSHFxFailure},
