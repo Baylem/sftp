@@ -976,6 +976,16 @@ func (f *fakeAPI) setOwner(ns, server, p string, uid, gid uint32) {
 	f.tree(ns, server)[p].owner = &[2]uint32{uid, gid}
 }
 
+// ownerOf returns the owner set on one entry (65532/65532 when none is set).
+func (f *fakeAPI) ownerOf(ns, server, p string) [2]uint32 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if n, ok := f.tree(ns, server)[p]; ok && n.owner != nil {
+		return *n.owner
+	}
+	return [2]uint32{65532, 65532}
+}
+
 // setChownFail makes every later chown answer status code.
 func (f *fakeAPI) setChownFail(code int) {
 	f.mu.Lock()

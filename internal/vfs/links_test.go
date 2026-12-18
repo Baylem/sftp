@@ -269,3 +269,44 @@ func TestDanglingLinkStatLstatAndWrite(t *testing.T) {
 		t.Fatalf("the link is now %q (link %v), want it unchanged", target, ok)
 	}
 }
+
+// lsetstat with an owner compares and changes the link's own owner
+// (nofollow=true); a plain chown compares its target's owner and follows.
+func TestLsetstatChownChangesTheLink(t *testing.T) {
+	fx := newFixture(t, nil, Options{}, testServers)
+	fx.api.seedFile(testNS, "survival", "/t.txt", []byte("target"))
+	fx.api.setOwner(testNS, "survival", "/t.txt", 1000, 0)
+	fx.api.seedSymlink(testNS, "survival", "/l", "t.txt")
+	fx.api.setOwner(testNS, "survival", "/l", 65532, 0)
+
+	// The target already has uid 1000: comparing with it would send nothing.
+	if err := fx.fs.Ext().Lsetstat(context.Background(), "/survival/l", attrUIDGID, be32(1000, 0)); err != nil {
+		t.Fatalf("Lsetstat: %v", err)
+	}
+	sent := fx.api.snapshot().chowns
+	if len(sent) != 1 || sent[0].Get("nofollow") != "true" || sent[0].Get("uid") != "1000" || sent[0].Has("gid") {
+		t.Fatalf("chown calls = %v, want one uid=1000 nofollow=true", sent)
+	}
+	if got := fx.api.ownerOf(testNS, "survival", "/l"); got != [2]uint32{1000, 0} {
+		t.Errorf("link owner = %v, want [1000 0]", got)
+	}
+	if got := fx.api.ownerOf(testNS, "survival", "/t.txt"); got != [2]uint32{1000, 0} {
+		t.Errorf("lsetstat changed the target's owner to %v", got)
+	}
+
+	// A plain chown follows: the target's uid 1000 is compared, so asking
+	// for 65532 sends it without nofollow.
+	if err := fx.fs.Filecmd(chownReq("/survival/l", 65532, 0)); err != nil {
+		t.Fatalf("chown: %v", err)
+	}
+	sent = fx.api.snapshot().chowns
+	if len(sent) != 2 || sent[1].Has("nofollow") || sent[1].Get("uid") != "65532" {
+		t.Fatalf("chown calls = %v, want a second uid=65532 without nofollow", sent)
+	}
+	if got := fx.api.ownerOf(testNS, "survival", "/t.txt"); got != [2]uint32{65532, 0} {
+		t.Errorf("target owner = %v, want [65532 0]", got)
+	}
+	if got := fx.api.ownerOf(testNS, "survival", "/l"); got != [2]uint32{1000, 0} {
+		t.Errorf("chown changed the link's own owner to %v", got)
+	}
+}
