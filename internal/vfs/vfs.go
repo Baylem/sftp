@@ -15,6 +15,7 @@ package vfs
 
 import (
 	"context"
+	"errors"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -81,6 +82,10 @@ type FS struct {
 	servers  []apiclient.ServerRef
 	loadedAt time.Time
 
+	// writersMu guards writers, the open write handles by path (attrs.go).
+	writersMu sync.Mutex
+	writers   map[string][]*writer
+
 	// statMu guards stats, the entries of recent listings (statcache.go).
 	statMu sync.Mutex
 	stats  map[string]cachedStat
@@ -119,6 +124,10 @@ var (
 	_ sftp.PosixRenameFileCmder = (*FS)(nil)
 	_ sftp.FileLister           = (*FS)(nil)
 	_ sftp.LstatFileLister      = (*FS)(nil)
+	_ sftp.OpenFileWriter       = (*FS)(nil)
+	_ sftp.NameLookupFileLister = (*FS)(nil)
+	_ sftp.StatVFSFileCmder     = (*FS)(nil)
+	_ sftp.WriterAtReaderAt     = (*writer)(nil)
 	_ sftp.TransferError        = (*writer)(nil)
 	_ io.ReaderAt               = (*readerAt)(nil)
 	_ io.Closer                 = (*readerAt)(nil)
@@ -351,12 +360,22 @@ func (f *FS) statLocation(ctx context.Context, loc location) (fileInfo, error) {
 		}
 		f.servedFresh(loc)
 		e, err := f.filesFor(loc).Stat(ctx, loc.rest)
+		if w := f.writerFor(loc); w != nil && errors.Is(err, apiclient.ErrNotFound) {
+			// A new file open for writing here exists for this connection
+			// before its commit, as a local file would.
+			return fileInfo{name: path.Base(loc.rest), mode: 0o644, size: w.Size(), modTime: time.Now()}, nil
+		}
 		if err != nil {
 			return fileInfo{}, f.fail("stat", err)
 		}
 		info := entryInfo(e)
 		if info.name == "" || info.name == "." {
 			info.name = path.Base(loc.rest)
+		}
+		if w := f.writerFor(loc); w != nil {
+			// A file open for writing here reports its current size, as a
+			// local file would.
+			info.size = w.Size()
 		}
 		return info, nil
 	}
