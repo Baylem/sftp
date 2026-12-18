@@ -82,14 +82,19 @@ func (f *FS) PosixRename(r *sftp.Request) error {
 // the unchanged one copied from its earlier stat, so only the id that differs
 // from the current owner goes to the API: "chown 1000 world" on a folder in a
 // group the agent may not set still works. Virtual folders and read-only
-// servers are refused.
-func (f *FS) chown(ctx context.Context, p string, uid, gid uint32) error {
+// servers are refused. With nofollow (lsetstat) a symbolic link's own owner
+// is compared and changed, never its target's.
+func (f *FS) chown(ctx context.Context, p string, uid, gid uint32, nofollow bool) error {
 	loc, err := f.resolveWrite(ctx, p)
 	if err != nil {
 		return err
 	}
 	files := f.filesFor(loc)
-	e, err := files.StatFollow(ctx, loc.rest)
+	stat, change := files.StatFollow, files.Chown
+	if nofollow {
+		stat, change = files.Stat, files.ChownLink
+	}
+	e, err := stat(ctx, loc.rest)
 	if err != nil {
 		return f.fail("chown stat", err)
 	}
@@ -116,7 +121,7 @@ func (f *FS) chown(ctx context.Context, p string, uid, gid uint32) error {
 		return nil
 	}
 	defer f.forget(loc)
-	return f.fail("chown", files.Chown(ctx, loc.rest, newUID, newGID))
+	return f.fail("chown", change(ctx, loc.rest, newUID, newGID))
 }
 
 // rename moves from to to inside one server. Virtual nodes and the server root

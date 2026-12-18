@@ -152,7 +152,7 @@ func (f *FS) setstatPath(ctx context.Context, p string, flags uint32, attrs []by
 		has = api.Mode != nil || api.Atime != nil || api.Mtime != nil
 	}
 	if a.hasOwner {
-		if err := f.chown(ctx, p, a.uid, a.gid); err != nil {
+		if err := f.chown(ctx, p, a.uid, a.gid, nofollow); err != nil {
 			return err
 		}
 	}
