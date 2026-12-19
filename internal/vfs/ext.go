@@ -123,15 +123,18 @@ func ownerName(id uint32) string {
 	switch id {
 	case 0:
 		return "root"
-	case agentID:
+	case agentID, legacyAgentID:
 		return "gameplane"
 	}
 	return ""
 }
 
 // agentID is the uid and gid of the Gameplane agent, the owner of what SFTP
-// uploads.
-const agentID = 65532
+// uploads ("gameplane" in leet). Agents before it ran as legacyAgentID.
+const (
+	agentID       = 643143
+	legacyAgentID = 65532
+)
 
 // LookupUserName implements sftp.NameLookupFileLister for "ls -l".
 func (f *FS) LookupUserName(uid string) string { return lookupName(uid) }
