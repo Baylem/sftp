@@ -76,12 +76,14 @@ func (d *directoryHandle) ListAt(dst []os.FileInfo, off int64) (int, error) {
 		d.entries = nil
 		return 0, d.err
 	}
-	remaining := d.entries[off:]
-	for i, entry := range remaining {
-		if i >= len(dst) {
-			return i, nil
+	// Reuse only the requested page, even when dst is a short view into
+	// a larger buffer. Never grow beyond the caller's storage.
+	page := dst[:0:len(dst)]
+	for _, entry := range d.entries[off:] {
+		if len(page) == cap(page) {
+			return len(page), nil
 		}
-		dst[i] = entry
+		page = append(page, entry)
 	}
-	return len(remaining), io.EOF
+	return len(page), io.EOF
 }

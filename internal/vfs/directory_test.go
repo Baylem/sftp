@@ -41,6 +41,9 @@ func TestDirectoryHandlePageBounds(t *testing.T) {
 		t.Fatalf("empty buffer: n=%d err=%v", n, err)
 	}
 	var dst [2]os.FileInfo
+	if n, err := d.ListAt(dst[:0], 0); n != 0 || err != nil || dst[0] != nil {
+		t.Fatalf("empty view into a larger buffer: n=%d err=%v entries=%v", n, err, dst)
+	}
 	for _, off := range []int64{-1, 1, 1 << 62} {
 		if n, err := d.ListAt(dst[:], off); n != 0 || !errors.Is(err, io.EOF) || dst[0] != nil {
 			t.Fatalf("offset %d: n=%d err=%v entries=%v", off, n, err, dst)
