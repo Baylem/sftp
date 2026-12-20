@@ -81,11 +81,10 @@ const (
 	maxHeldBytes  = 4 << 20 // total size of retained backing buffers
 	maxHeldRanges = 128     // bound lookups when a client skips many small gaps
 
-	// The API revalidates active downloads every five seconds. Use the
-	// same absolute limit for bytes buffered here or by the HTTP client,
-	// and check sooner when a client resumes after an idle period.
+	// Buffered bytes must never rely on an authorization older than
+	// five seconds. Tolerate short pauses between pipelined batches.
 	readRecheckInterval = 5 * time.Second
-	readIdleInterval    = time.Second
+	readIdleInterval    = 2 * time.Second
 )
 
 // heldRange is a run of file bytes read past and kept for a later ReadAt.
@@ -152,6 +151,14 @@ func (r *readerAt) ReadAt(p []byte, off int64) (int, error) {
 		n += m
 		r.pos += int64(m)
 		count(r.fs.onBytes, "read", m)
+		// Waiting for a range or a slow body can outlast the authorization
+		// used at the start of this call. Never release that stale page.
+		if r.pinned && m > 0 {
+			if err := r.confirmBytes(); err != nil {
+				clear(p[:n])
+				return 0, err
+			}
+		}
 		if err == nil {
 			continue
 		}
@@ -172,6 +179,17 @@ func (r *readerAt) ReadAt(p []byte, off int64) (int, error) {
 	return n, nil
 }
 
+func (r *readerAt) confirmBytes() error {
+	if err := r.ctx.Err(); err != nil {
+		r.dropBuffers()
+		return r.fs.fail("read", err)
+	}
+	if time.Since(r.verified) < readRecheckInterval {
+		return nil
+	}
+	return r.probeRead()
+}
+
 func (r *readerAt) checkRead(off int64, held bool) error {
 	now := time.Now()
 	idle := now.Sub(r.checked) >= readIdleInterval
@@ -184,9 +202,18 @@ func (r *readerAt) checkRead(off int64, held bool) error {
 	if !idle && now.Sub(r.verified) < readRecheckInterval {
 		return nil
 	}
+	return r.probeRead()
+}
+
+func (r *readerAt) probeRead() error {
+	now := time.Now()
 	if _, err := r.files.Probe(r.ctx, r.path, "read"); err != nil {
 		r.dropBuffers()
 		return r.fs.fail("read", err)
+	}
+	if r.ctx.Err() != nil || time.Since(now) >= readRecheckInterval {
+		r.dropBuffers()
+		return sftp.ErrSSHFxFailure
 	}
 	r.verified = now
 	return nil

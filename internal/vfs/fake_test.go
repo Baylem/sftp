@@ -70,6 +70,7 @@ type node struct {
 // stats is a copy of the fake's call counters, taken under its lock.
 type stats struct {
 	serversCalls  int
+	listCalls     int
 	statCalls     int
 	listedChecks  int
 	statfsCalls   int
@@ -440,6 +441,7 @@ func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	switch parts[3] {
 	case "list":
+		f.st.listCalls++
 		f.list(w, m, p)
 	case "stat":
 		if q.Get("listed") == "1" && q.Get("expectedUID") != "" && !q.Has("intent") {

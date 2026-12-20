@@ -93,7 +93,8 @@ func TestPinnedReadRechecksAfterIdleAndDuringContinuousReads(t *testing.T) {
 	reader.verified = time.Now().Add(-2 * time.Second)
 	reader.checked = time.Now()
 	read(1, 1)
-	read(4, 1) // Hold bytes 2 and 3.
+	reader.checked = time.Now().Add(-1250 * time.Millisecond) // A short batch pause must not cost a probe.
+	read(4, 1)                                                // Hold bytes 2 and 3.
 	reader.checked = time.Now().Add(-2 * time.Second)
 	if n, err := reader.ReadAt(make([]byte, 1), math.MaxInt64); n != 0 || !errors.Is(err, io.EOF) {
 		t.Fatalf("offset past EOF: %d %v", n, err)
@@ -111,5 +112,38 @@ func TestPinnedReadRechecksAfterIdleAndDuringContinuousReads(t *testing.T) {
 	read(0, 3) // A new download verifies the backward seek itself.
 	if got := fx.api.snapshot().downloads; got != 3 {
 		t.Fatalf("held reads and a backward seek opened %d downloads", got)
+	}
+}
+
+type delayedRead struct {
+	io.ReadCloser
+	reader *readerAt
+}
+
+func (d delayedRead) Read(dst []byte) (int, error) {
+	n, err := d.ReadCloser.Read(dst)
+	// Simulate an authorization deadline passing inside the HTTP read.
+	d.reader.verified = time.Now().Add(-readRecheckInterval)
+	return n, err
+}
+
+func TestPinnedReadRechecksBeforeReturningSlowBytes(t *testing.T) {
+	fx := pinnedFixture(t)
+	fx.api.requireUID("first")
+	fx.api.seedFile(testNS, "survival", "/file", []byte("0123456789"))
+	handle, err := fx.fs.Fileread(openReq("/file", fxfRead))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := handle.(*readerAt)
+	defer reader.Close()
+	var data [1]byte
+	if n, err := reader.ReadAt(data[:], 0); err != nil || n != 1 || data[0] != '0' {
+		t.Fatalf("first byte: %d %v %q", n, err, data)
+	}
+	reader.cur = delayedRead{reader.cur, reader}
+	fx.api.requireUID("replacement")
+	if n, err := reader.ReadAt(data[:], 1); n != 0 || err == nil || data[0] != 0 || reader.cur != nil {
+		t.Fatalf("returned data from a replaced server: %d %v %q", n, err, data)
 	}
 }

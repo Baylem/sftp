@@ -165,7 +165,7 @@ type location struct {
 }
 
 // virtual reports whether the location is a synthetic directory that the API
-// does not hold. Stat answers those without an API call.
+// does not hold. Resolve checks the visibility of named virtual nodes.
 func (l location) virtual() bool { return l.kind != kindRemote }
 
 // writable reports whether create, rename and remove may apply here. The
@@ -255,7 +255,13 @@ func (f *FS) resolve(ctx context.Context, p string) (location, error) {
 
 // serverLocation resolves a server and the rest of the path below it.
 func (f *FS) serverLocation(ctx context.Context, ns, server string, rest []string) (location, error) {
-	ref, err := f.findServer(ctx, ns, server)
+	// Server folders are virtual. A stat of the folder has no subsequent
+	// file request to check visibility, so resolve it from live inventory.
+	var since time.Time
+	if len(rest) == 0 {
+		since = time.Now()
+	}
+	ref, err := f.findServer(ctx, ns, server, since)
 	if err != nil {
 		return location{}, f.fail("servers", err)
 	}
@@ -301,7 +307,7 @@ func (f *FS) resolveWrite(ctx context.Context, p string) (location, error) {
 // serverReadOnly reports whether the inventory marks the server read-only for
 // this session. A server missing from the inventory is left to the API.
 func (f *FS) serverReadOnly(ctx context.Context, ns, server string) (bool, error) {
-	list, err := f.inventory(ctx, false)
+	list, err := f.inventory(ctx, time.Time{})
 	if err != nil {
 		return false, err
 	}
@@ -313,12 +319,13 @@ func (f *FS) serverReadOnly(ctx context.Context, ns, server string) (bool, error
 	return false, nil
 }
 
-// inventory returns the servers the session may reach. It is cached for
-// serverCacheTTL unless force is set.
-func (f *FS) inventory(ctx context.Context, force bool) ([]apiclient.ServerRef, error) {
+// File operations recheck the pinned UID at the API and may reuse a recent
+// inventory to locate it. Virtual entries need a discovery check started
+// during this request. Namespace resolution and listing share that one check.
+func (f *FS) inventory(ctx context.Context, since time.Time) ([]apiclient.ServerRef, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if !force && f.loaded && time.Since(f.loadedAt) < serverCacheTTL {
+	if !f.loadedAt.Before(since) && f.loaded && time.Since(f.loadedAt) < serverCacheTTL {
 		return f.servers, nil
 	}
 	started := time.Now()
@@ -333,8 +340,8 @@ func (f *FS) inventory(ctx context.Context, force bool) ([]apiclient.ServerRef, 
 }
 
 // findServer resolves the tree's current inventory selection and UID.
-func (f *FS) findServer(ctx context.Context, ns, server string) (*apiclient.ServerRef, error) {
-	list, err := f.inventory(ctx, false)
+func (f *FS) findServer(ctx context.Context, ns, server string, since time.Time) (*apiclient.ServerRef, error) {
+	list, err := f.inventory(ctx, since)
 	if err != nil {
 		return nil, err
 	}
@@ -349,7 +356,7 @@ func (f *FS) findServer(ctx context.Context, ns, server string) (*apiclient.Serv
 // hasNamespace reports whether any reachable server is in a namespace other
 // than the default one and named ns.
 func (f *FS) hasNamespace(ctx context.Context, ns string) (bool, error) {
-	list, err := f.inventory(ctx, false)
+	list, err := f.inventory(ctx, time.Now())
 	if err != nil {
 		return false, err
 	}
@@ -432,10 +439,10 @@ func (f *FS) statLocation(ctx context.Context, loc location, follow bool) (fileI
 }
 
 // listLocation lists a directory location, excluding reserved names.
-func (f *FS) listLocation(ctx context.Context, loc location) ([]fileInfo, error) {
+func (f *FS) listLocation(ctx context.Context, loc location, since time.Time) ([]fileInfo, error) {
 	switch loc.kind {
 	case kindRoot:
-		list, err := f.inventory(ctx, true)
+		list, err := f.inventory(ctx, since)
 		if err != nil {
 			return nil, f.fail("list", err)
 		}
@@ -443,7 +450,7 @@ func (f *FS) listLocation(ctx context.Context, loc location) ([]fileInfo, error)
 		seenNS := false
 		for _, s := range list {
 			if s.Namespace == f.defNS {
-				out = append(out, f.virtualInfo(s.Server))
+				out = append(out, f.serverInfo(s))
 			} else {
 				seenNS = true
 			}
@@ -453,7 +460,7 @@ func (f *FS) listLocation(ctx context.Context, loc location) ([]fileInfo, error)
 		}
 		return sortInfos(out), nil
 	case kindNamespaces:
-		list, err := f.inventory(ctx, false)
+		list, err := f.inventory(ctx, since)
 		if err != nil {
 			return nil, f.fail("list", err)
 		}
@@ -467,14 +474,14 @@ func (f *FS) listLocation(ctx context.Context, loc location) ([]fileInfo, error)
 		}
 		return sortInfos(out), nil
 	case kindNamespace:
-		list, err := f.inventory(ctx, false)
+		list, err := f.inventory(ctx, since)
 		if err != nil {
 			return nil, f.fail("list", err)
 		}
 		var out []fileInfo
 		for _, s := range list {
 			if s.Namespace == loc.namespace {
-				out = append(out, f.virtualInfo(s.Server))
+				out = append(out, f.serverInfo(s))
 			}
 		}
 		return sortInfos(out), nil
@@ -497,6 +504,12 @@ func (f *FS) listLocation(ctx context.Context, loc location) ([]fileInfo, error)
 	}
 }
 
+func (f *FS) serverInfo(s apiclient.ServerRef) fileInfo {
+	info := f.virtualInfo(s.Server)
+	info.serverUID = s.UID
+	return info
+}
+
 // sortInfos orders directories first, then by name, so listings are stable.
 func sortInfos(in []fileInfo) []fileInfo {
 	slices.SortFunc(in, func(a, b fileInfo) int {
@@ -513,10 +526,11 @@ func sortInfos(in []fileInfo) []fileInfo {
 
 // fileInfo is an os.FileInfo for one entry.
 type fileInfo struct {
-	name    string
-	size    int64
-	mode    fs.FileMode
-	modTime time.Time
+	name      string
+	serverUID string // identity of a virtual server folder, never sent to the client
+	size      int64
+	mode      fs.FileMode
+	modTime   time.Time
 	// owner holds the numeric uid and gid when the API reported them.
 	owner *syscall.Stat_t
 }
@@ -564,7 +578,7 @@ func entryInfo(e apiclient.Entry) fileInfo {
 	return info
 }
 
-// listerAt serves a slice of infos to pkg/sftp in pieces.
+// listerAt serves a single Stat or Lstat result.
 type listerAt []os.FileInfo
 
 // ListAt implements sftp.ListerAt. It returns io.EOF with the last entries.
@@ -577,15 +591,6 @@ func (l listerAt) ListAt(ls []os.FileInfo, off int64) (int, error) {
 		return n, io.EOF
 	}
 	return n, nil
-}
-
-// infosToLister converts infos to a sftp.ListerAt.
-func infosToLister(in []fileInfo) listerAt {
-	out := make(listerAt, len(in))
-	for i, info := range in {
-		out[i] = info
-	}
-	return out
 }
 
 // count reports bytes moved in one direction when a hook is set.

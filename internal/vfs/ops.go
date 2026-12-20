@@ -14,15 +14,7 @@ func (f *FS) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
 	ctx := r.Context()
 	switch r.Method {
 	case "List":
-		loc, err := f.resolve(ctx, r.Filepath)
-		if err != nil {
-			return nil, err
-		}
-		infos, err := f.listLocation(ctx, loc)
-		if err != nil {
-			return nil, err
-		}
-		return infosToLister(infos), nil
+		return f.openDirectory(ctx, r.Filepath)
 	case "Stat":
 		return f.stat(ctx, r.Filepath, true)
 	default:
