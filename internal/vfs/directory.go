@@ -77,12 +77,11 @@ func (d *directoryHandle) ListAt(dst []os.FileInfo, off int64) (int, error) {
 		return 0, d.err
 	}
 	remaining := d.entries[off:]
-	n := min(len(dst), len(remaining))
-	for i := range n {
-		dst[i] = remaining[i]
+	for i, entry := range remaining {
+		if i >= len(dst) {
+			return i, nil
+		}
+		dst[i] = entry
 	}
-	if n == len(remaining) {
-		return n, io.EOF
-	}
-	return n, nil
+	return len(remaining), io.EOF
 }

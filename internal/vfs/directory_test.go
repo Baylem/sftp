@@ -32,6 +32,25 @@ func assertDirectoryRefused(t *testing.T, d *directoryHandle, offset int64) {
 	}
 }
 
+func TestDirectoryHandlePageBounds(t *testing.T) {
+	fx := pinnedFixture(t)
+	fx.api.requireUID("first")
+	fx.api.seedFile(testNS, "survival", "/a", []byte("a"))
+	d := directoryForTest(t, fx, "/")
+	if n, err := d.ListAt(nil, 0); n != 0 || err != nil {
+		t.Fatalf("empty buffer: n=%d err=%v", n, err)
+	}
+	var dst [2]os.FileInfo
+	for _, off := range []int64{-1, 1, 1 << 62} {
+		if n, err := d.ListAt(dst[:], off); n != 0 || !errors.Is(err, io.EOF) || dst[0] != nil {
+			t.Fatalf("offset %d: n=%d err=%v entries=%v", off, n, err, dst)
+		}
+	}
+	if n, err := d.ListAt(dst[:], 0); n != 1 || !errors.Is(err, io.EOF) || dst[0] == nil || dst[0].Name() != "a" || dst[1] != nil {
+		t.Fatalf("oversized buffer: n=%d err=%v entries=%v", n, err, dst)
+	}
+}
+
 func TestDirectoryHandleRefreshesOnlyWhenDue(t *testing.T) {
 	fx := pinnedFixture(t)
 	fx.api.requireUID("first")
