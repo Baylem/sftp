@@ -132,6 +132,25 @@ func (r *readerAt) ReadAt(p []byte, off int64) (int, error) {
 		r.takeHeld(i, p, off)
 		return len(p), nil
 	}
+	n, err := r.readStream(p, off)
+	if !r.pinned || n == 0 {
+		return n, err
+	}
+	// A partial packet can outlive its authorization while closing the
+	// first body or resuming the range. pkg/sftp sends a prefix with EOF.
+	if err != nil && !errors.Is(err, io.EOF) {
+		r.dropBuffers()
+		clear(p[:n])
+		return 0, err
+	}
+	if check := r.confirmBytes(); check != nil {
+		clear(p[:n])
+		return 0, check
+	}
+	return n, err
+}
+
+func (r *readerAt) readStream(p []byte, off int64) (int, error) {
 	n := 0
 	retried := false
 	for n < len(p) {
@@ -151,14 +170,6 @@ func (r *readerAt) ReadAt(p []byte, off int64) (int, error) {
 		n += m
 		r.pos += int64(m)
 		count(r.fs.onBytes, "read", m)
-		// Waiting for a range or a slow body can outlast the authorization
-		// used at the start of this call. Never release that stale page.
-		if r.pinned && m > 0 {
-			if err := r.confirmBytes(); err != nil {
-				clear(p[:n])
-				return 0, err
-			}
-		}
 		if err == nil {
 			continue
 		}

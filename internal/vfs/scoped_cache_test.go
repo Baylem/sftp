@@ -147,3 +147,67 @@ func TestPinnedReadRechecksBeforeReturningSlowBytes(t *testing.T) {
 		t.Fatalf("returned data from a replaced server: %d %v %q", n, err, data)
 	}
 }
+
+type delayedReadClose struct {
+	io.ReadCloser
+	reader *readerAt
+}
+
+func (d delayedReadClose) Close() error {
+	// The first body supplied a prefix. Its authorization expires before
+	// the range retry, after the last successful Read on this body.
+	d.reader.verified = time.Now().Add(-readRecheckInterval)
+	return d.ReadCloser.Close()
+}
+
+func TestPinnedReadConfirmsPartialPacketAfterRangeRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		slow, revoked bool
+		probes        int
+	}{
+		{"shortened", false, false, 1},
+		{"slow EOF", true, false, 2},
+		{"replaced", true, true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := pinnedFixture(t)
+			fx.api.requireUID("first")
+			fx.api.seedFile(testNS, "survival", "/file", []byte("abc"))
+			handle, err := fx.fs.Fileread(openReq("/file", fxfRead))
+			if err != nil {
+				t.Fatal(err)
+			}
+			reader := handle.(*readerAt)
+			defer reader.Close()
+			// Shorten the file between the opening stat and the download.
+			// The next packet reads b and resumes at offset 2, now EOF.
+			fx.api.seedFile(testNS, "survival", "/file", []byte("ab"))
+			var data [2]byte
+			if n, err := reader.ReadAt(data[:1], 0); n != 1 || err != nil || data[0] != 'a' {
+				t.Fatalf("initial read = %d, %v, %q", n, err, data)
+			}
+			if tc.slow {
+				reader.cur = delayedReadClose{reader.cur, reader}
+			}
+			if tc.revoked {
+				fx.api.requireUID("replacement")
+			}
+			n, err := reader.ReadAt(data[:], 1)
+			if tc.revoked {
+				if n != 0 || err == nil || errors.Is(err, io.EOF) || data[0] != 0 || reader.cur != nil {
+					t.Fatalf("denied resume returned a prefix: %d, %v, %q", n, err, data)
+				}
+			} else if n != 1 || !errors.Is(err, io.EOF) || data[0] != 'b' {
+				t.Fatalf("short read = %d, %v, %q", n, err, data)
+			}
+			got := fx.api.snapshot()
+			if got.statCalls != tc.probes {
+				t.Fatalf("got %d probes including open, want %d", got.statCalls, tc.probes)
+			}
+			if !tc.revoked && (got.downloads != 2 || len(got.ranges) != 2 || got.ranges[1] != "bytes=2-") {
+				t.Fatalf("got %d downloads, ranges %q", got.downloads, got.ranges)
+			}
+		})
+	}
+}
