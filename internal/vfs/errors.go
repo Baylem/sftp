@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/GameplanePanel/gameplane/sftp/internal/apiclient"
 	"github.com/pkg/sftp"
@@ -39,9 +40,14 @@ func toSFTP(err error) error {
 	case errors.Is(err, apiclient.ErrNotFound):
 		return sftp.ErrSSHFxNoSuchFile
 	case errors.Is(err, apiclient.ErrPermission),
-		errors.Is(err, apiclient.ErrUnauthorized),
-		errors.Is(err, apiclient.ErrBadRequest):
+		errors.Is(err, apiclient.ErrUnauthorized):
 		return sftp.ErrSSHFxPermissionDenied
+	case errors.Is(err, apiclient.ErrBadRequest):
+		if refusedPath(err) {
+			return sftp.ErrSSHFxPermissionDenied
+		}
+		// The API refused the request itself (a bad mode, offset or name).
+		return sftp.ErrSSHFxBadMessage
 	case errors.Is(err, apiclient.ErrExists):
 		return failure("file exists")
 	case errors.Is(err, apiclient.ErrNoSpace):
@@ -52,11 +58,24 @@ func toSFTP(err error) error {
 		return failure("bad offset")
 	case errors.Is(err, apiclient.ErrBusy):
 		return failure("server busy, try again")
+	case errors.Is(err, apiclient.ErrUnsupported):
+		return sftp.ErrSSHFxOpUnsupported
 	case errors.Is(err, apiclient.ErrUnavailable):
 		return failure("server not available, try again")
 	default:
 		return sftp.ErrSSHFxFailure
 	}
+}
+
+// refusedPath reports whether a 400 refused the path itself: a dotfile or a
+// path that leaves the server's folder. Those are permission errors to the
+// client, like on any system that hides part of its tree.
+func refusedPath(err error) bool {
+	var e *apiclient.Error
+	if !errors.As(err, &e) {
+		return false
+	}
+	return strings.Contains(e.Msg, "dotfile") || strings.Contains(e.Msg, "escapes root")
 }
 
 // failure returns a generic failure status carrying msg. pkg/sftp sends the

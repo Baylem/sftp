@@ -8,8 +8,8 @@ import (
 	"github.com/pkg/sftp"
 )
 
-// Filelist serves List (directory listing) and Stat requests. Readlink is not
-// supported.
+// Filelist serves List (directory listing) and Stat requests. Readlink goes
+// to Readlink.
 func (f *FS) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
 	ctx := r.Context()
 	switch r.Method {
@@ -24,33 +24,31 @@ func (f *FS) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
 		}
 		return infosToLister(infos), nil
 	case "Stat":
-		return f.stat(ctx, r.Filepath)
+		return f.stat(ctx, r.Filepath, true)
 	default:
 		return nil, sftp.ErrSSHFxOpUnsupported
 	}
 }
 
-// Lstat answers Lstat requests. Symlinks are reported as themselves, which is
-// what the API's stat does.
+// Lstat answers Lstat requests: a symbolic link is reported as itself.
 func (f *FS) Lstat(r *sftp.Request) (sftp.ListerAt, error) {
-	return f.stat(r.Context(), r.Filepath)
+	return f.stat(r.Context(), r.Filepath, false)
 }
 
-// stat returns a one-entry lister for p.
-func (f *FS) stat(ctx context.Context, p string) (sftp.ListerAt, error) {
+// stat returns a one-entry lister for p; follow answers for a link's target.
+func (f *FS) stat(ctx context.Context, p string, follow bool) (sftp.ListerAt, error) {
 	loc, err := f.resolve(ctx, p)
 	if err != nil {
 		return nil, err
 	}
-	info, err := f.statLocation(ctx, loc)
+	info, err := f.statLocation(ctx, loc, follow)
 	if err != nil {
 		return nil, err
 	}
 	return listerAt{info}, nil
 }
 
-// Filecmd handles Setstat, Rename, Mkdir, Rmdir and Remove. Link, Symlink and
-// Readlink are refused.
+// Filecmd handles Setstat, Rename, Mkdir, Rmdir, Remove, Symlink and Link.
 func (f *FS) Filecmd(r *sftp.Request) error {
 	ctx := r.Context()
 	switch r.Method {
@@ -64,6 +62,11 @@ func (f *FS) Filecmd(r *sftp.Request) error {
 		return f.remove(ctx, r.Filepath, true)
 	case "Remove":
 		return f.remove(ctx, r.Filepath, false)
+	case "Symlink":
+		// pkg/sftp: Filepath is the link's target as sent, Target the new link.
+		return f.symlink(ctx, r.Target, r.Filepath)
+	case "Link":
+		return f.link(ctx, r.Target, r.Filepath)
 	default:
 		return sftp.ErrSSHFxOpUnsupported
 	}
@@ -75,36 +78,49 @@ func (f *FS) PosixRename(r *sftp.Request) error {
 	return f.rename(r.Context(), r.Filepath, r.Target, true)
 }
 
-// SSH_FILEXFER_ATTR_* bits of a Setstat request's attribute flags.
-const (
-	attrFlagSize   = 0x00000001
-	attrFlagUIDGID = 0x00000002
-)
-
-// setstat accepts mode and time changes as no-ops, after checking the path
-// exists. Owner changes are refused, and so is truncation through attributes.
-//
-// The attribute flags come from r.Flags: for Setstat (and Fsetstat) pkg/sftp
-// stores the packet's attribute flags there. r.AttrFlags() reads a private
-// copy that only the library's own packet decoding fills since v1.13.13.
-func (f *FS) setstat(ctx context.Context, r *sftp.Request) error {
-	loc, err := f.resolve(ctx, r.Filepath)
-	if err != nil {
-		return err
-	}
-	if r.Flags&attrFlagUIDGID != 0 {
+// chown sets the owner and/or group of one entry. OpenSSH sends both ids,
+// the unchanged one copied from its earlier stat, so only the id that differs
+// from the current owner goes to the API: "chown 1000 world" on a folder in a
+// group the agent may not set still works. Virtual folders and read-only
+// servers are refused. With nofollow (lsetstat) a symbolic link's own owner
+// is compared and changed, never its target's.
+func (f *FS) chown(ctx context.Context, loc location, uid, gid uint32, nofollow bool) error {
+	if !loc.writable() {
 		return sftp.ErrSSHFxPermissionDenied
 	}
-	if r.Flags&attrFlagSize != 0 {
-		return sftp.ErrSSHFxOpUnsupported
+	files := f.filesFor(loc)
+	stat, change := files.StatFollow, files.Chown
+	if nofollow {
+		stat, change = files.Stat, files.ChownLink
 	}
-	if loc.virtual() {
+	e, err := stat(ctx, loc.rest)
+	if err != nil {
+		return f.fail("chown stat", err)
+	}
+	newUID, newGID := int64(uid), int64(gid)
+	// OpenSSH chown and chgrp send back the id they leave alone as the stat
+	// showed it. When that stat came from the listing cache and the owner has
+	// changed since, an id equal to the shown one may be either the one left
+	// alone or one the user asked for: refuse rather than guess. The entry is
+	// dropped from the cache, so a retry stats the current owner and works.
+	if servedUID, servedGID, ok := f.servedOwner(loc); ok && e.HasOwner &&
+		((servedUID == uid && e.UID != uid) || (servedGID == gid && e.GID != gid)) {
+		f.forget(loc)
+		return sftp.ErrSSHFxFailure
+	}
+	if e.HasOwner {
+		if e.UID == uid {
+			newUID = -1
+		}
+		if e.GID == gid {
+			newGID = -1
+		}
+	}
+	if newUID < 0 && newGID < 0 {
 		return nil
 	}
-	if _, err := f.filesFor(loc).Stat(ctx, loc.rest); err != nil {
-		return f.fail("setstat", err)
-	}
-	return nil
+	defer f.forget(loc)
+	return f.fail("chown", change(ctx, loc.rest, newUID, newGID))
 }
 
 // rename moves from to to inside one server. Virtual nodes and the server root

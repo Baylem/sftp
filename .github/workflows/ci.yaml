@@ -1,6 +1,7 @@
 # CI: the shared Gameplane workflow for split components (lint with Gameplane's
 # .golangci.yml and .hadolint.yaml, race tests on amd64 and arm64 with the
-# .testcoverage.yml gate, govulncheck, image build). Pinned by SHA.
+# .testcoverage.yml gate, govulncheck, image build and, on pull
+# requests, the Gameplane kind e2e tests this repo's pointer bump selects). Pinned by SHA.
 name: ci
 
 on:
@@ -20,7 +21,7 @@ concurrency:
 
 jobs:
   ci:
-    uses: GameplanePanel/Gameplane/.github/workflows/go-component.yaml@c4f95ed2175287efb8c3dac35188f5318971963d # master
+    uses: GameplanePanel/Gameplane/.github/workflows/go-component.yaml@6d94bff6b879fc61b9fed28256e2ed4196c9b02a # master
     with:
       # This repo is the sftp/ submodule in Gameplane; the Dockerfile copies sftp/...
       path: sftp

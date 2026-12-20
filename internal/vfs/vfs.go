@@ -15,6 +15,7 @@ package vfs
 
 import (
 	"context"
+	"errors"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -23,6 +24,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/GameplanePanel/gameplane/sftp/internal/apiclient"
@@ -80,6 +82,10 @@ type FS struct {
 	servers  []apiclient.ServerRef
 	loadedAt time.Time
 
+	// writersMu guards writers, the open write handles by path (attrs.go).
+	writersMu sync.Mutex
+	writers   map[string][]*writer
+
 	// statMu guards stats, the entries of recent listings (statcache.go).
 	statMu       sync.Mutex
 	stats        map[string]cachedStat
@@ -119,6 +125,11 @@ var (
 	_ sftp.PosixRenameFileCmder = (*FS)(nil)
 	_ sftp.FileLister           = (*FS)(nil)
 	_ sftp.LstatFileLister      = (*FS)(nil)
+	_ sftp.OpenFileWriter       = (*FS)(nil)
+	_ sftp.NameLookupFileLister = (*FS)(nil)
+	_ sftp.ReadlinkFileLister   = (*FS)(nil)
+	_ sftp.StatVFSFileCmder     = (*FS)(nil)
+	_ sftp.WriterAtReaderAt     = (*writer)(nil)
 	_ sftp.TransferError        = (*writer)(nil)
 	_ io.ReaderAt               = (*readerAt)(nil)
 	_ io.Closer                 = (*readerAt)(nil)
@@ -176,18 +187,38 @@ func splitParts(clean string) []string {
 	return strings.Split(trimmed, "/")
 }
 
-// hiddenPath reports whether any component of the clean path starts with a
-// dot. Such files are never listed, read or written through SFTP.
-func hiddenPath(clean string) bool {
-	for _, part := range splitParts(clean) {
-		if strings.HasPrefix(part, ".") {
+// reservedPrefixes name the entries the agent keeps for itself: Gameplane's
+// own state and the temporary files of writes in progress. They match the
+// agent's list (agent/internal/files/follow_linux.go in Gameplane). Other
+// dotfiles are ordinary files.
+var reservedPrefixes = []string{
+	".gameplane",
+	".write-", ".create-", ".upload-", ".stream-", ".edit-",
+	".archive-", ".manifest-", ".ex-", ".up-", ".dl-",
+}
+
+// reservedName reports whether one path component is reserved.
+func reservedName(name string) bool {
+	for _, p := range reservedPrefixes {
+		if strings.HasPrefix(name, p) {
 			return true
 		}
 	}
 	return false
 }
 
-// resolve maps a client path to a location. Dotted components and unknown
+// hiddenPath reports whether any component of the clean path is reserved.
+// Such entries are never listed, read or written through SFTP.
+func hiddenPath(clean string) bool {
+	for _, part := range splitParts(clean) {
+		if reservedName(part) {
+			return true
+		}
+	}
+	return false
+}
+
+// resolve maps a client path to a location. Reserved components and unknown
 // servers or namespaces give ErrSSHFxNoSuchFile. Other failures come back as
 // SFTP statuses too.
 func (f *FS) resolve(ctx context.Context, p string) (location, error) {
@@ -237,7 +268,7 @@ func (f *FS) serverLocation(ctx context.Context, ns, server string, rest []strin
 	return location{kind: kindRemote, namespace: ns, server: server, uid: ref.UID, rest: "/" + strings.Join(rest, "/")}, nil
 }
 
-// resolveWrite is resolve for a path that will be changed. Dotted names are
+// resolveWrite is resolve for a path that will be changed. Reserved names are
 // refused as permission errors, and so are virtual nodes and server roots.
 func (f *FS) resolveWrite(ctx context.Context, p string) (location, error) {
 	if hiddenPath(path.Clean("/" + p)) {
@@ -290,13 +321,14 @@ func (f *FS) inventory(ctx context.Context, force bool) ([]apiclient.ServerRef, 
 	if !force && f.loaded && time.Since(f.loadedAt) < serverCacheTTL {
 		return f.servers, nil
 	}
+	started := time.Now()
 	list, err := f.api.Servers(ctx, f.token)
 	if err != nil {
 		return nil, err
 	}
 	f.servers = list
 	f.loaded = true
-	f.loadedAt = time.Now()
+	f.loadedAt = started
 	return list, nil
 }
 
@@ -339,8 +371,10 @@ func (f *FS) virtualInfo(name string) fileInfo {
 	return fileInfo{name: name, mode: fs.ModeDir | 0o755, modTime: f.started}
 }
 
-// statLocation answers a stat for a location. Virtual nodes never call the API.
-func (f *FS) statLocation(ctx context.Context, loc location) (fileInfo, error) {
+// statLocation answers a stat for a location. Virtual nodes never call the
+// API. With follow, a symbolic link answers for its target (stat); without,
+// for itself (lstat).
+func (f *FS) statLocation(ctx context.Context, loc location, follow bool) (fileInfo, error) {
 	switch loc.kind {
 	case kindRoot:
 		return f.virtualInfo("/"), nil
@@ -351,19 +385,36 @@ func (f *FS) statLocation(ctx context.Context, loc location) (fileInfo, error) {
 	case kindServer:
 		return f.virtualInfo(loc.server), nil
 	default:
-		if info, ok := f.cachedInfo(loc, statCacheTTL); ok {
-			if loc.uid == "" {
-				return info, nil
+		if info, ok := f.cachedInfo(loc, statCacheTTL); ok && (!follow || info.mode&fs.ModeSymlink == 0) {
+			if loc.uid != "" {
+				if err := f.filesFor(loc).CheckListedStat(ctx, loc.rest); err != nil {
+					return fileInfo{}, f.fail("stat", err)
+				}
 			}
-			if err := f.filesFor(loc).CheckListedStat(ctx, loc.rest); err != nil {
-				return fileInfo{}, f.fail("stat", err)
-			}
-			// A writer can finish or the entry can expire during the check.
-			if checked, current := f.cachedInfo(loc, statCacheTTL); current {
+			// Expiry, invalidation or a replacement symlink during authorization
+			// requires a live stat. Only record an owner we actually returned.
+			if checked, current := f.serveCached(loc, follow); current {
 				return checked, nil
 			}
 		}
-		e, err := f.filesFor(loc).Stat(ctx, loc.rest)
+		f.servedFresh(loc)
+		stat := f.filesFor(loc).Stat
+		if follow {
+			stat = f.filesFor(loc).StatFollow
+		}
+		e, err := stat(ctx, loc.rest)
+		if w := f.writerFor(loc); w != nil && errors.Is(err, apiclient.ErrNotFound) {
+			// A hidden or replaced server also answers 404. Require a live,
+			// authorized edit before reporting any unpublished metadata.
+			if loc.uid != "" {
+				if _, checkErr := w.edit.Size(ctx); checkErr != nil {
+					return fileInfo{}, f.fail("edit stat", checkErr)
+				}
+			}
+			// A new file open for writing here exists for this connection
+			// before its commit, as a local file would.
+			return fileInfo{name: path.Base(loc.rest), mode: 0o644, size: w.Size(), modTime: time.Now()}, nil
+		}
 		if err != nil {
 			return fileInfo{}, f.fail("stat", err)
 		}
@@ -371,11 +422,16 @@ func (f *FS) statLocation(ctx context.Context, loc location) (fileInfo, error) {
 		if info.name == "" || info.name == "." {
 			info.name = path.Base(loc.rest)
 		}
+		if w := f.writerFor(loc); w != nil {
+			// A file open for writing here reports its current size, as a
+			// local file would.
+			info.size = w.Size()
+		}
 		return info, nil
 	}
 }
 
-// listLocation lists a directory location. Dotted names are filtered out.
+// listLocation lists a directory location, excluding reserved names.
 func (f *FS) listLocation(ctx context.Context, loc location) ([]fileInfo, error) {
 	switch loc.kind {
 	case kindRoot:
@@ -431,7 +487,7 @@ func (f *FS) listLocation(ctx context.Context, loc location) ([]fileInfo, error)
 		out := make([]fileInfo, 0, len(entries))
 		for _, e := range entries {
 			info := entryInfo(e)
-			if strings.HasPrefix(info.name, ".") {
+			if reservedName(info.name) {
 				continue
 			}
 			out = append(out, info)
@@ -461,6 +517,8 @@ type fileInfo struct {
 	size    int64
 	mode    fs.FileMode
 	modTime time.Time
+	// owner holds the numeric uid and gid when the API reported them.
+	owner *syscall.Stat_t
 }
 
 // Name implements os.FileInfo.
@@ -478,8 +536,16 @@ func (i fileInfo) ModTime() time.Time { return i.modTime }
 // IsDir implements os.FileInfo.
 func (i fileInfo) IsDir() bool { return i.mode.IsDir() }
 
-// Sys implements os.FileInfo. It is nil, so pkg/sftp reports uid and gid 0.
-func (i fileInfo) Sys() any { return nil }
+// Sys implements os.FileInfo. With a known owner it is a *syscall.Stat_t
+// carrying only Uid and Gid: pkg/sftp then sends the UIDGID attribute (which
+// OpenSSH needs before chown and chgrp) and shows the ids in "ls -l".
+// Without one it is nil, and pkg/sftp sends no owner (ls shows 0 0).
+func (i fileInfo) Sys() any {
+	if i.owner == nil {
+		return nil
+	}
+	return i.owner
+}
 
 // entryInfo converts an API entry to a fileInfo.
 func entryInfo(e apiclient.Entry) fileInfo {
@@ -491,7 +557,11 @@ func entryInfo(e apiclient.Entry) fileInfo {
 	if name == "" {
 		name = path.Base(e.Path)
 	}
-	return fileInfo{name: name, size: e.Size, mode: mode, modTime: e.ModTime}
+	info := fileInfo{name: name, size: e.Size, mode: mode, modTime: e.ModTime}
+	if e.HasOwner {
+		info.owner = &syscall.Stat_t{Uid: e.UID, Gid: e.GID}
+	}
+	return info
 }
 
 // listerAt serves a slice of infos to pkg/sftp in pieces.

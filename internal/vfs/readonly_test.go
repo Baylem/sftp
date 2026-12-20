@@ -29,8 +29,8 @@ func TestReadOnlyServerRefusesWritesAtOpen(t *testing.T) {
 	if fx.api.has(testNS, "survival", "/denied.txt") || fx.api.has(testNS, "survival", "/denied") {
 		t.Fatalf("read-only server changed")
 	}
-	if got := fx.api.snapshot().streamQueries; len(got) != 0 {
-		t.Fatalf("read-only open reached the stream route: %v", got)
+	if got := fx.api.snapshot().editOpens; len(got) != 0 {
+		t.Fatalf("read-only open reached the editopen route: %v", got)
 	}
 
 	for _, p := range []string{"/creative/ok.txt", "/_namespaces/" + otherNS + "/modded/ok.txt"} {
