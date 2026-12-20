@@ -149,7 +149,6 @@ func (w *writer) WriteAt(p []byte, off int64) (int, error) {
 		return 0, err
 	}
 	if off < 0 {
-		w.abort(errTransferAborted)
 		return 0, failure("negative offset")
 	}
 	if len(p) == 0 {

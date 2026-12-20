@@ -84,6 +84,27 @@ func TestPinnedEditCannotMoveToReplacement(t *testing.T) {
 	}
 }
 
+func TestPinnedNegativeOffsetLeavesTheEditUsable(t *testing.T) {
+	fx := pinnedFixture(t)
+	fx.api.requireUID("first")
+	fx.api.seedFile(testNS, "survival", "/file", []byte("before"))
+	w, err := fx.fs.Filewrite(openReq("/file", fxfWrite))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeOrFail(t, w)
+	if n, err := w.WriteAt([]byte("x"), -1); n != 0 || !errors.Is(err, sftp.ErrSSHFxFailure) {
+		t.Fatalf("negative write = %d, %v", n, err)
+	}
+	if n, err := w.WriteAt([]byte("B"), 0); n != 1 || err != nil {
+		t.Fatalf("retry = %d, %v", n, err)
+	}
+	var buf [6]byte
+	if n, err := w.(*writer).ReadAt(buf[:], 0); n != len(buf) || err != nil || string(buf[:]) != "Before" {
+		t.Fatalf("retried edit = %q, %v", buf, err)
+	}
+}
+
 func TestPinnedPendingOffsetsExpireWithChunks(t *testing.T) {
 	fx := pinnedFixture(t)
 	fx.api.requireUID("first")
