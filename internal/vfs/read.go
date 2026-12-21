@@ -62,7 +62,7 @@ type readerAt struct {
 	release func()
 
 	mu        sync.Mutex // guards the fields below and serialises reads
-	checked   time.Time  // most recent read request, for idle detection
+	lastRead  time.Time  // last read completion, for idle detection
 	verified  time.Time  // start of the most recent authorized download or probe
 	cur       io.ReadCloser
 	pos       int64 // offset the next byte of cur comes from
@@ -124,6 +124,9 @@ func (r *readerAt) ReadAt(p []byte, off int64) (int, error) {
 	}
 	i := r.heldIndex(off, len(p))
 	if r.pinned {
+		// Measure idle time after the download or probe finishes. The
+		// separate authorization deadline still includes time on the wire.
+		defer func() { r.lastRead = time.Now() }()
 		if err := r.checkRead(off, i >= 0); err != nil {
 			return 0, err
 		}
@@ -203,8 +206,7 @@ func (r *readerAt) confirmBytes() error {
 
 func (r *readerAt) checkRead(off int64, held bool) error {
 	now := time.Now()
-	idle := now.Sub(r.checked) >= readIdleInterval
-	r.checked = now
+	idle := now.Sub(r.lastRead) >= readIdleInterval
 	// A fresh Range request authorizes itself. Only recheck separately
 	// when this read can use held data or the existing HTTP body.
 	if !held && (r.cur == nil || off < r.pos || off-r.pos > maxSkipBytes) {

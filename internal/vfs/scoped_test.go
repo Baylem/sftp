@@ -95,7 +95,7 @@ func TestPinnedTargetAndTreeFileHandles(t *testing.T) {
 				t.Fatal(err)
 			}
 			stale.Store(true)
-			reader.checked = time.Now().Add(-2 * time.Second)
+			reader.lastRead = time.Now().Add(-2 * time.Second)
 			if _, err = reader.ReadAt(make([]byte, 1), 0); err == nil || errors.Is(err, io.EOF) {
 				t.Fatal("served a revoked or replaced file", err)
 			}

@@ -4,7 +4,10 @@ import (
 	"errors"
 	"io"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/GameplanePanel/gameplane/sftp/internal/apiclient"
@@ -70,6 +73,20 @@ func TestListedMetadataCannotCrossServerIdentities(t *testing.T) {
 	}
 }
 
+func checkPinnedRead(t *testing.T, reader io.ReaderAt, api *fakeAPI) func(int64, int) {
+	t.Helper()
+	return func(off int64, probes int) {
+		t.Helper()
+		var data [1]byte
+		if n, err := reader.ReadAt(data[:], off); n != 1 || err != nil || data[0] != '0'+byte(off) {
+			t.Fatalf("read at %d: %q, %v", off, data, err)
+		}
+		if got := api.snapshot().statCalls; got != probes {
+			t.Fatalf("read at %d: probes including open = %d, want %d", off, got, probes)
+		}
+	}
+}
+
 func TestPinnedReadRechecksAfterIdleAndDuringContinuousReads(t *testing.T) {
 	fx := pinnedFixture(t)
 	fx.api.seedFile(testNS, "survival", "/file", []byte("0123456789"))
@@ -79,23 +96,14 @@ func TestPinnedReadRechecksAfterIdleAndDuringContinuousReads(t *testing.T) {
 	}
 	reader := handle.(*readerAt)
 	defer reader.Close()
-	read := func(off int64, probes int) {
-		t.Helper()
-		var data [1]byte
-		if n, err := reader.ReadAt(data[:], off); n != 1 || err != nil || data[0] != '0'+byte(off) {
-			t.Fatalf("read at %d: %q, %v", off, data, err)
-		}
-		if got := fx.api.snapshot().statCalls; got != probes {
-			t.Fatalf("read at %d: probes including open = %d, want %d", off, got, probes)
-		}
-	}
+	read := checkPinnedRead(t, reader, fx.api)
 	read(0, 1)
 	reader.verified = time.Now().Add(-2 * time.Second)
-	reader.checked = time.Now()
+	reader.lastRead = time.Now()
 	read(1, 1)
-	reader.checked = time.Now().Add(-1250 * time.Millisecond) // A short batch pause must not cost a probe.
-	read(4, 1)                                                // Hold bytes 2 and 3.
-	reader.checked = time.Now().Add(-2 * time.Second)
+	reader.lastRead = time.Now().Add(-1250 * time.Millisecond) // A short batch pause must not cost a probe.
+	read(4, 1)                                                 // Hold bytes 2 and 3.
+	reader.lastRead = time.Now().Add(-2 * time.Second)
 	if n, err := reader.ReadAt(make([]byte, 1), math.MaxInt64); n != 0 || !errors.Is(err, io.EOF) {
 		t.Fatalf("offset past EOF: %d %v", n, err)
 	}
@@ -103,16 +111,70 @@ func TestPinnedReadRechecksAfterIdleAndDuringContinuousReads(t *testing.T) {
 	if got := fx.api.snapshot().downloads; got != 2 {
 		t.Fatalf("backward seek opened %d downloads", got)
 	}
-	reader.checked = time.Now().Add(-2 * time.Second)
+	reader.lastRead = time.Now().Add(-2 * time.Second)
 	read(2, 2)
 	reader.verified = time.Now().Add(-6 * time.Second)
-	reader.checked = time.Now()
+	reader.lastRead = time.Now()
 	read(3, 3)
 	reader.verified = time.Now().Add(-6 * time.Second)
 	read(0, 3) // A new download verifies the backward seek itself.
 	if got := fx.api.snapshot().downloads; got != 3 {
 		t.Fatalf("held reads and a backward seek opened %d downloads", got)
 	}
+}
+
+type timedFileTransport struct {
+	api   *fakeAPI
+	delay time.Duration
+}
+
+func (tr *timedFileTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	w := httptest.NewRecorder()
+	tr.api.serve(w, req)
+	time.Sleep(tr.delay)
+	return w.Result(), nil
+}
+
+func TestPinnedReadMeasuresIdleFromCompletion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		api := &fakeAPI{servers: testServers, fileUID: "first", trees: map[string]map[string]*node{}}
+		api.seedFile(testNS, "survival", "/file", []byte("0123456789"))
+		transport := &timedFileTransport{api: api}
+		client, err := apiclient.NewWithHTTPClient(apiclient.Config{BaseURL: "https://panel.test"}, &http.Client{Transport: transport})
+		if err != nil {
+			t.Fatal(err)
+		}
+		target := &apiclient.Target{Namespace: testNS, Server: "survival", UID: "first"}
+		fs := New(client, apiclient.Session{Token: testToken, User: "Alice", Target: target}, Options{})
+		handle, err := fs.Fileread(openReq("/file", fxfRead))
+		if err != nil {
+			t.Fatal(err)
+		}
+		reader := handle.(*readerAt)
+		defer reader.Close()
+		read := checkPinnedRead(t, reader, api)
+
+		transport.delay = 2 * time.Second
+		read(0, 1) // The download took two seconds.
+		read(3, 1) // The next packet is already waiting. Hold bytes 1 and 2.
+		time.Sleep(1500 * time.Millisecond)
+		read(1, 1)
+		time.Sleep(1500 * time.Millisecond)
+		read(2, 2) // Five seconds since download start, despite no idle gap.
+		read(4, 2) // A two-second probe must not cause another probe.
+		transport.delay = 0
+		time.Sleep(2 * time.Second)
+		read(5, 3) // A real gap still requires a probe.
+		if got := api.snapshot().downloads; got != 1 {
+			t.Fatalf("pipelined reads opened %d downloads, want one", got)
+		}
+
+		transport.delay = 5 * time.Second
+		time.Sleep(2 * time.Second)
+		if n, err := reader.ReadAt(make([]byte, 1), 6); n != 0 || err == nil || reader.cur != nil {
+			t.Fatalf("probe expired in transit: n=%d, err=%v, stream open=%t", n, err, reader.cur != nil)
+		}
+	})
 }
 
 type delayedRead struct {
