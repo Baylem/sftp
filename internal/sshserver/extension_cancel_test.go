@@ -3,7 +3,6 @@ package sshserver
 import (
 	"context"
 	"encoding/binary"
-	"io"
 	"testing"
 
 	"github.com/GameplanePanel/gameplane/sftp/internal/apiclient"
@@ -68,7 +67,7 @@ func TestDisconnectCancelsBusyExtensions(t *testing.T) {
 		t.Fatalf("sftp subsystem: %v", err)
 	}
 	for id := range uint32(requests) {
-		if _, err := in.Write(lsetstatPacket(id)); err != nil && err != io.EOF {
+		if _, err := in.Write(lsetstatPacket(id)); err != nil {
 			t.Fatalf("send: %v", err)
 		}
 	}
