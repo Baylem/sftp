@@ -55,6 +55,12 @@ const (
 	MaxWriteLen = MaxPacket - 1024
 )
 
+// maxExtended caps the extended requests one session answers at once. Each
+// holds its packet, up to MaxPacket, until its reply is written, so without a
+// cap a client that never reads replies could fill the server's memory.
+// OpenSSH's sftp-server answers one at a time.
+const maxExtended = 4
+
 // Handler performs the file operations behind the extensions.
 type Handler interface {
 	// Fsync flushes a file open for writing on this connection.
@@ -112,15 +118,19 @@ type Session struct {
 	opens   map[uint32]string // OPEN request id -> path, until its HANDLE or STATUS
 	handles map[string]string // handle -> path
 	wg      sync.WaitGroup
+	slots   chan struct{} // one entry per extended request in progress
 	closed  bool
 }
 
-// New wraps ch for handler h. ctx bounds the extension calls.
+// New wraps ch for handler h. ctx bounds the extension calls and must end
+// when the client goes away: while maxExtended of them run, Run does not read
+// the channel, so it cannot see the client leave.
 func New(ctx context.Context, ch io.ReadWriteCloser, h Handler) *Session {
 	r, w := io.Pipe()
 	return &Session{
 		ch: ch, h: h, ctx: ctx, inR: r, inW: w,
 		opens: map[uint32]string{}, handles: map[string]string{},
+		slots: make(chan struct{}, maxExtended),
 	}
 }
 
@@ -216,9 +226,17 @@ func (s *Session) intercept(pkt []byte) bool {
 		if !d.ok || !handled(name) {
 			return false
 		}
+		// At the cap, wait instead of reading on: the SSH window then stops
+		// the client.
+		select {
+		case s.slots <- struct{}{}:
+		case <-s.ctx.Done():
+			return true
+		}
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
+			defer func() { <-s.slots }()
 			s.send(s.answer(id, name, d))
 		}()
 		return true

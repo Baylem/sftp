@@ -660,6 +660,8 @@ func (s *Server) serveSession(ctx context.Context, nc ssh.NewChannel, st *connSt
 		}
 	})
 	defer initTimer.Stop()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	var sftpDone sync.WaitGroup
 	// mine is set once this channel runs the connection's sftp subsystem.
 	// While another channel runs it, this one is an extra: every request is
@@ -694,6 +696,8 @@ func (s *Server) serveSession(ctx context.Context, nc ssh.NewChannel, st *connSt
 			refuse(req)
 		}
 	}
+	// The channel is closed: stop the extension calls still running for it.
+	cancel()
 	sftpDone.Wait()
 	_ = ch.Close()
 }

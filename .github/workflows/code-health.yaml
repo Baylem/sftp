@@ -21,4 +21,4 @@ jobs:
     permissions:
       contents: read
       pull-requests: write # the sticky PR comment
-    uses: GameplanePanel/Gameplane/.github/workflows/code-health.yaml@078cfc8ff5ac21389152394a7d9a7dc18023679d # master
+    uses: GameplanePanel/Gameplane/.github/workflows/code-health.yaml@cc95364de8ef6452112edca063b94a0556617f2f # master
